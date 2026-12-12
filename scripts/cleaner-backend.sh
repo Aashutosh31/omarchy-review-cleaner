@@ -2,18 +2,19 @@
 # Review Cleaner backend.
 #
 # Usage:
-#   cleaner-backend.sh scan  <pacman|journal|trash|cache>
-#   cleaner-backend.sh clean <pacman|journal>
-#   cleaner-backend.sh clean <trash|cache> <path> <size> <inode> <tree> [...]
+#   cleaner-backend.sh scan  <pacman|journal|trash|cache> v1 <request-id>
+#   cleaner-backend.sh clean <pacman|journal> v1 <request-id>
+#   cleaner-backend.sh clean <trash|cache> v1 <request-id> <path> <size> <inode> <tree> [...]
 #
 # `scan` is read-only. It reports what a cleanup would remove.
 # `clean` is only called after the QML side has shown the candidate paths and
 # the user has confirmed. For trash and cache it receives the exact reviewed
-# snapshot (path, size, inode, and a fingerprint of the whole reviewed tree)
+# snapshot (path, size, inode, and a fingerprint bound to the reviewed tree,
+# the category's directory identities, and, for Trash, the sidecar state)
 # and refuses anything that no longer matches. Directories are deleted from a
 # verified manifest instead of with `rm -rf`, so entries added after the review
 # are never removed.
-# It never uses sudo and never touches a path outside the category it owns.
+# It never uses sudo. Filesystem checks are pathname-based, not atomic.
 #
 # stdout is one JSON object:
 #   {"category":"...","size_bytes":N,"items":[{"path":"...","size":N,"ino":"N","tree":"..."},...]}
@@ -21,17 +22,22 @@
 
 set -u
 set -o pipefail
+export LC_ALL=C
 
-HOME_DIR="${HOME:-}"
-if [[ -z "$HOME_DIR" || "$HOME_DIR" == "/" ]]; then
-  printf 'HOME is not set to a user directory; refusing to run.\n' >&2
+if (( EUID == 0 || UID != EUID )); then
+  printf 'Refusing to run the backend as root or with a different effective UID.\n' >&2
   exit 1
 fi
+HOME_DIR="${HOME:-}"
 HOME_DIR="${HOME_DIR%/}"
+if [[ "$HOME_DIR" != /* || "$HOME_DIR/" == *//* || "$HOME_DIR/" == */./* || "$HOME_DIR/" == */../* ]]; then
+  printf 'HOME is not a canonical absolute user directory; refusing to run.\n' >&2
+  exit 1
+fi
 
 # The reviewed-tree fingerprint needs these; fail loudly rather than silently
 # producing an empty fingerprint that could never be confirmed.
-for tool in find sort stat sha256sum xargs mktemp; do
+for tool in find sort stat sha256sum xargs mktemp unlink flock iconv head timeout; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     printf '%s is required but was not found.\n' "$tool" >&2
     exit 1
@@ -41,19 +47,36 @@ done
 readonly TRASH_FILES="$HOME_DIR/.local/share/Trash/files"
 readonly TRASH_INFO="$HOME_DIR/.local/share/Trash/info"
 readonly CACHE_ROOT="$HOME_DIR/.cache"
-readonly JOURNAL_TARGET_BYTES=$((50 * 1024 * 1024))
+readonly CACHE_FORMAT="${BASH_SOURCE[0]%/*}/cache-format.py"
+declare -Ar CACHE_GROUPS=(
+  [thumbnails/normal]=thumbnails [thumbnails/large]=thumbnails
+  [thumbnails/x-large]=thumbnails [thumbnails/xx-large]=thumbnails
+  [fontconfig]=fontconfig
+  [mise/node]=mise [mise/python]=mise
+)
+readonly CACHE_KNOWLEDGE_FILE="${BASH_SOURCE[0]%/*}/cache-knowledge.json"
+readonly YAY_PACKAGE_DIR='^yay/[a-z0-9@_+][a-z0-9@._+-]*$'
+readonly PACMAN_HELPER=/usr/libexec/review-cleaner-pacman
+readonly PACMAN_PREVIEW="${BASH_SOURCE[0]%/*}/review-cleaner-pacman"
+readonly PACMAN_ACTION=/usr/share/polkit-1/actions/org.omarchy.reviewcleaner.pacman.policy
+# Do not silently fall back to generic pkexec when the reviewed action is absent.
+readonly PACMAN_ACTION_SHA=93543d89d89c8236816f1b637bd013dc0dcc6f2b2f22d4fc06498f1cf9d10a7d
+readonly PACMAN_HELPER_SHA=67cc58de25604383406b7e962ba92710dd810908a1dc614aa034f753d41d9b86
 # A reviewed list larger than this is almost certainly a mistake or an attempt
 # to overflow the argument vector; refuse it rather than deleting at scale.
-readonly MAX_REVIEWED_ITEMS=4096
+readonly MAX_REVIEWED_ITEMS=128 MAX_REQUEST_BYTES=65536 MAX_PATH_BYTES=1024
+readonly MAX_TREE_ENTRIES=2048 MAX_TREE_PATH_BYTES=1048576 MAX_EXTERNAL_BYTES=131072
+readonly MAX_MOUNT_BYTES=1048576
 
 TOTAL=0
 ITEMS_JSON=""
+declare -A counts=([removed]=0 [skipped]=0 [partial]=0 [failed]=0 [uncertain]=0)
 
 usage() {
   cat >&2 <<'EOF'
-Usage: cleaner-backend.sh scan  <pacman|journal|trash|cache>
-       cleaner-backend.sh clean <pacman|journal>
-       cleaner-backend.sh clean <trash|cache> <path> <size> <inode> <tree> [...]
+Usage: cleaner-backend.sh scan  <pacman|journal|trash|cache> v1 <request-id>
+       cleaner-backend.sh clean <pacman|journal> v1 <request-id>
+       cleaner-backend.sh clean <trash|cache> v1 <request-id> <path> <size> <inode> <tree> [...]
 EOF
 }
 
@@ -90,7 +113,40 @@ emit_result() {
   local category=$1
   local total=$2
   local items=$3
-  printf '{"category":"%s","size_bytes":%d,"items":[%s]}\n' "$category" "$total" "$items"
+  local knowledge=""
+  printf '{"protocol_version":1,"request_id":"%s","operation":"scan","category":"%s","completeness":"complete","root_state":"%s","size_bytes":%d,"items":[%s]' \
+    "$request_id" "$category" "${root_state:-available}" "$total" "$items"
+  if [[ "$category" == cache ]]; then
+    # This presentation metadata is read only on Scan and has no role in Clean.
+    if [[ -x /usr/bin/python3 && -f "$CACHE_KNOWLEDGE_FILE" && -r "$CACHE_KNOWLEDGE_FILE" ]]; then
+      knowledge=$(timeout -k 1 2 /usr/bin/python3 -I -c '
+import json, sys
+raw = sys.stdin.buffer.read(8193)
+if len(raw) > 8192:
+    sys.exit(1)
+data = json.loads(raw)
+if not isinstance(data, dict):
+    sys.exit(1)
+print(json.dumps(data, separators=(",", ":"), allow_nan=False))
+' < "$CACHE_KNOWLEDGE_FILE" 2>/dev/null) || knowledge=""
+    fi
+    printf ',"cache_registry":%s' "${knowledge:-"{}"}"
+  fi
+  printf '}\n'
+}
+
+utf8() {
+  iconv -f UTF-8 -t UTF-16LE | iconv -f UTF-16LE -t UTF-8
+}
+
+displayable_path() {
+  # Do not send control or directional override characters through the UI.
+  [[ ${#1} -le MAX_PATH_BYTES && ! "$1" =~ [[:cntrl:]] &&
+     ! "$1" =~ $'\xc2'[$'\x80'-$'\x9f'] &&
+     ! "$1" =~ $'\xe2\x80'[$'\x8e'$'\x8f'$'\xaa'-$'\xae'] &&
+     ! "$1" =~ $'\xe2\x81'[$'\xa6'-$'\xa9'] &&
+     "$1" != *$'\xd8\x9c'* ]] || return 1
+  printf '%s' "$1" | utf8 >/dev/null 2>&1
 }
 
 add_item() {
@@ -98,104 +154,305 @@ add_item() {
   local size=$2
   local ino=${3:-0}
   local tree=${4:-}
+  local eligibility=${5:-inspect-only}
+  local reason=${6:-report_only}
+  local cache_type=${7:-}
+  local excluded_size=${8:-null}
+  displayable_path "$path" || return 0
+  [[ "$size" == null || "$size" =~ ^(0|[1-9][0-9]{0,14})$ ]] || return 0
   if [[ ! "$tree" =~ ^[0-9a-f]{64}$ ]]; then
     tree=""
   fi
   if [[ -n "$ITEMS_JSON" ]]; then
     ITEMS_JSON+=","
   fi
-  ITEMS_JSON+="{\"path\":\"$(json_escape "$path")\",\"size\":$size,\"ino\":\"$ino\",\"tree\":\"$tree\"}"
-  TOTAL=$((TOTAL + size))
-}
-
-file_size() {
-  local path=$1
-  local size
-  size=$(stat -c %s -- "$path" 2>/dev/null) || size=0
-  printf '%s' "${size:-0}"
-}
-
-du_size() {
-  local path=$1
-  local size
-  size=$(du -s -x --block-size=1 -- "$path" 2>/dev/null | awk '{print $1; exit}') || size=0
-  printf '%s' "${size:-0}"
-}
-
-path_size() {
-  local path=$1
-  if [[ -L "$path" || -f "$path" ]]; then
-    file_size "$path"
-  else
-    du_size "$path"
+  ITEMS_JSON+="{\"path\":\"$(json_escape "$path")\",\"size\":$size,\"ino\":\"$ino\",\"tree\":\"$tree\",\"eligibility\":\"$eligibility\",\"reason_code\":\"$reason\""
+  if [[ "$category" == cache ]]; then
+    ITEMS_JSON+=",\"cache_type\":\"$cache_type\",\"excluded_size_bytes\":$excluded_size"
+  fi
+  ITEMS_JSON+="}"
+  if [[ "$size" != null && ( "$category" != cache || "$eligibility" == eligible ) ]]; then
+    TOTAL=$((TOTAL + size))
   fi
 }
 
-path_inode() {
-  local path=$1
-  local ino
-  ino=$(stat -c %i -- "$path" 2>/dev/null) || ino=0
-  printf '%s' "${ino:-0}"
+file_size() {
+  local kind size
+  IFS=: read -r kind size < <(stat --printf='%F:%s\n' -- "$1" 2>/dev/null)
+  if [[ ( "$kind" == 'regular file' || "$kind" == 'regular empty file' ) && "$size" =~ ^[0-9]{1,15}$ ]]; then
+    printf '%s' "$size"
+  else
+    printf null
+  fi
+}
+
+# The roots are derived from HOME, never from the cleanup request. Stat each
+# component without following its final symlink, including components above
+# HOME. Compare directory identity, not timestamps changed by our own unlinks.
+directory_records() {
+  LC_ALL=C stat --printf='%F:%d:%i:%u\n' -- "$@" 2>/dev/null
+}
+
+read_mount_table() {
+  local -n destination=$1
+  # read reports EOF on procfs; empty and over-limit snapshots are refused.
+  destination=""
+  { IFS= read -r -d '' -n "$((MAX_MOUNT_BYTES + 1))" destination < /proc/self/mountinfo; } 2>/dev/null
+  [[ "$destination" == *$'\n' && ${#destination} -le MAX_MOUNT_BYTES ]] || return 1
+  destination=${destination%$'\n'}
+}
+
+acquire_operation_lock() {
+  local runtime=/run/user/$EUID lock=/run/user/$EUID/review-cleaner
+  local user_record expected actual parent_record mount_line mount_path
+  [[ ! -L /run && ! -L /run/user && ! -L "$runtime" ]] || return 1
+  user_record=$(stat -c '%F:%d:%i:%u:%a' -- "$runtime" 2>/dev/null) || return 1
+  [[ "$user_record" == "directory:"*":$EUID:700" ]] || return 1
+  parent_record=$(directory_records / /run /run/user) || return 1
+  mkdir -m 700 -- "$lock" 2>/dev/null || [[ -d "$lock" ]] || return 1
+  expected=$(stat -c '%F:%d:%i:%u:%a' -- "$lock" 2>/dev/null) || return 1
+  local device=${user_record#directory:}
+  device=${device%%:*}
+  [[ "$expected" == "directory:$device:"*":$EUID:700" ]] || return 1
+  read_mount_table mount_line || return 1
+  while IFS=' ' read -r _ _ _ _ mount_path _; do
+    printf -v mount_path '%b' "$mount_path"
+    [[ "$mount_path" != "$lock" ]] || return 1
+  done <<< "$mount_line"
+  { exec {LOCK_FD}<"$lock"; } 2>/dev/null || return 1
+  actual=$(stat -Lc '%F:%d:%i:%u:%a' -- "/proc/$$/fd/$LOCK_FD" 2>/dev/null) || return 1
+  [[ "$actual" == "$expected" ]] || return 1
+  flock -n -E 75 "$LOCK_FD" || return $?
+  [[ $(stat -c '%F:%d:%i:%u:%a' -- "$lock" 2>/dev/null) == "$expected" &&
+     $(stat -c '%F:%d:%i:%u:%a' -- "$runtime" 2>/dev/null) == "$user_record" &&
+     $(directory_records / /run /run/user) == "$parent_record" ]]
+}
+
+capture_boundary() {
+  local path=$CATEGORY_ROOT type device inode owner index
+  local home_mount="" mount_root mount_point mount_parent id parent dev rest
+  local -A devices=()
+  BOUNDARY_PATHS=()
+  while [[ -n "$path" ]]; do
+    BOUNDARY_PATHS+=("$path")
+    path=${path%/*}
+  done
+  BOUNDARY_PATHS+=(/)
+  if [[ "$category" == trash ]]; then
+    BOUNDARY_PATHS+=("$TRASH_INFO")
+  fi
+  BOUNDARY_REASON=unsafe_root
+  BOUNDARY_RECORDS=$(directory_records "${BOUNDARY_PATHS[@]}") || return 1
+  index=0
+  while IFS=: read -r type device inode owner; do
+    [[ "$type" == directory ]] || return 1
+    path=${BOUNDARY_PATHS[index]}
+    [[ -x "$path" ]] || return 1
+    devices["$path"]=$device
+    if [[ "$path" == "$HOME_DIR" ]]; then
+      [[ "$owner" == "$EUID" ]] || return 1
+      HOME_DEVICE=$device
+    fi
+    index=$((index + 1))
+  done <<< "$BOUNDARY_RECORDS"
+  [[ -r "$CATEGORY_ROOT" && ( "$category" != trash || -r "$TRASH_INFO" ) ]] || return 1
+
+  BOUNDARY_REASON=mount_boundary
+  read_mount_table MOUNT_SNAPSHOT || return 1
+  while IFS=' ' read -r id parent dev mount_root mount_point rest; do
+    [[ "$id" =~ ^[0-9]+$ && "$mount_point" == /* && -n "$rest" ]] || return 1
+    # mountinfo encodes whitespace and backslashes as octal escapes.
+    printf -v mount_point '%b' "$mount_point"
+    if [[ "$mount_point" != / && "$HOME_DIR/" == "$mount_point/"* ]]; then
+      mount_parent=${mount_point%/*}
+      mount_parent=${mount_parent:-/}
+      [[ "${devices[$mount_point]}" != "${devices[$mount_parent]}" ]] || return 1
+      if [[ "$mount_point" == "$HOME_DIR" ]]; then
+        # Allow an ordinary dedicated HOME filesystem, not a subtree bind
+        # or a stacked mount at HOME. System mounts above HOME are the anchor.
+        [[ -z "$home_mount" && "$mount_root" == / ]] || return 1
+        home_mount=$mount_point
+      fi
+    elif [[ "$mount_point" == "$HOME_DIR/"* ]]; then
+      if [[ "$CATEGORY_ROOT/" == "$mount_point/"* || "$mount_point" == "$CATEGORY_ROOT/"* ||
+            ( "$category" == trash && ( "$TRASH_INFO/" == "$mount_point/"* || "$mount_point" == "$TRASH_INFO/"* ) ) ]]; then
+        return 1
+      fi
+    fi
+  done <<< "$MOUNT_SNAPSHOT"
+
+  for path in "${BOUNDARY_PATHS[@]}"; do
+    if [[ "$path" == "$HOME_DIR/"* && "${devices[$path]}" != "$HOME_DEVICE" ]]; then
+      return 1
+    fi
+  done
+}
+
+mounts_unchanged() {
+  local current
+  read_mount_table current && [[ "$current" == "$MOUNT_SNAPSHOT" ]]
+}
+
+boundary_is_current() {
+  local current
+  current=$(directory_records "${BOUNDARY_PATHS[@]}") && [[ "$current" == "$BOUNDARY_RECORDS" ]] &&
+    mounts_unchanged
+}
+
+report_boundary_refusal() {
+  printf 'Refusing %s: %s (unsafe or unverifiable cleanup boundary).\n' "$category" "$1" >&2
+  if [[ "$mode" == clean ]]; then
+    if [[ "$category" == pacman || "$category" == journal ]]; then
+      emit_policy_cleanup refused "$1"
+    else
+      emit_cleanup refused "$1"
+    fi
+  else
+    printf '{"protocol_version":1,"request_id":"%s","operation":"scan","category":"%s","size_bytes":0,"items":[],"status":"refused","completeness":"unavailable","reason_code":"%s"}\n' \
+      "$request_id" "$category" "$1"
+  fi
+}
+
+category_is_absent() {
+  local wanted=$CATEGORY_ROOT current relative component observed
+  local category=home CATEGORY_ROOT=$HOME_DIR
+  local BOUNDARY_PATHS BOUNDARY_RECORDS BOUNDARY_REASON HOME_DEVICE MOUNT_SNAPSHOT
+  # Only infer absence below a verified ancestor. Do not classify an aliased,
+  # inaccessible, or invalid component as an empty category.
+  relative=${wanted#"$HOME_DIR"/}
+  while :; do
+    current=$CATEGORY_ROOT
+    component=${relative%%/*}
+    observed=$(stat -c %F -- "$current/$component" 2>&1) || {
+      [[ "$observed" == *': No such file or directory' ]] || return 1
+      capture_boundary && boundary_is_current || return 1
+      if observed=$(stat -c %F -- "$current/$component" 2>&1); then
+        return 1
+      fi
+      [[ "$observed" == *': No such file or directory' ]] && boundary_is_current
+      return $?
+    }
+    [[ "$observed" == directory && "$relative" == */* ]] || return 1
+    CATEGORY_ROOT=$current/$component
+    relative=${relative#*/}
+  done
+}
+
+# Linux stat (LC_ALL=C) lets us distinguish ENOENT from other failures. The
+# parent has already been verified; a dangling link is a present non-file.
+sidecar_state() {
+  local info=$TRASH_INFO/${1##*/}.trashinfo identity type device links
+  if identity=$(LC_ALL=C TZ=UTC stat --printf='%F:%d:%h:%i:%s:%y:%z' -- "$info" 2>&1); then
+    IFS=: read -r type device links _ <<< "$identity"
+    [[ ( "$type" == 'regular file' || "$type" == 'regular empty file' ) &&
+       "$device" == "$HOME_DEVICE" && "$links" == 1 ]] || return 1
+    printf '%s' "$identity"
+  elif [[ "$identity" == *': No such file or directory' ]]; then
+    printf 'absent'
+  else
+    return 1
+  fi
+}
+
+bind_fingerprint() {
+  local digest
+  digest=$(printf '%s\0' 'review-boundary-v1' "$category" "$CATEGORY_ROOT" \
+    "$BOUNDARY_RECORDS" "$1" "$2" | sha256sum) || return 1
+  printf '%s' "${digest%% *}"
+}
+
+# -xdev does not reject a top-level volume or the mountpoint entry itself.
+# Check the device on every emitted name, in addition to the mountinfo guard.
+tree_paths() {
+  local device path count=0 bytes=0
+  local -a depth=()
+  if [[ "${2:-}" == direct ]]; then depth=(-maxdepth 1); fi
+  device=$(stat -c %d -- "$1" 2>/dev/null) || return 1
+  if [[ "$device" != "$HOME_DEVICE" ]]; then
+    return 1
+  fi
+  timeout -k 1 15 find "$1" -xdev "${depth[@]}" -mindepth 0 -printf '%D\0%p\0' 2>/dev/null |
+    while IFS= read -r -d '' device && IFS= read -r -d '' path; do
+      count=$((count + 1))
+      bytes=$((bytes + ${#path} + 1))
+      [[ "$device" == "$HOME_DEVICE" ]] || return 1
+      (( count <= MAX_TREE_ENTRIES && bytes <= MAX_TREE_PATH_BYTES )) || return 1
+      printf '%s\0' "$path"
+    done | utf8 2>/dev/null
 }
 
 # One stat record per entry, as NUL-separated fields:
-#   type, device, inode, size, mtime, ctime, path
+#   type, device, inode, size, mtime, ctime, link count, path
 # Feeding paths in reverse lexicographic order puts every child before its
 # parent, so the same record stream drives both the fingerprint and
 # children-first deletion.
 stat_records() {
-  LC_ALL=C TZ=UTC xargs -0 -r stat \
-    --printf='%F\0%d\0%i\0%s\0%y\0%z\0%n\0' -- 2>/dev/null
+  TZ=UTC timeout -k 1 15 xargs -0 -r stat \
+    --printf='%F\0%d\0%i\0%s\0%y\0%z\0%h\0%n\0' -- 2>/dev/null
 }
 
-# Hash every descendant's path, type, device, inode, size, mtime, and ctime in
-# a deterministic order. This catches changes that leave the top-level inode
-# and aggregate size unchanged (replaced children, add/remove swaps, in-place
-# writes). `-xdev` keeps the fingerprint and the later deletion on the same
-# filesystem as the reviewed entry.
-tree_fingerprint_once() {
-  local path=$1
-  local out
-  if ! out=$(
-    find "$path" -xdev -mindepth 0 -print0 2>/dev/null \
-      | LC_ALL=C TZ=UTC sort -zr \
-      | stat_records \
-      | sha256sum
-  ); then
-    return 1
-  fi
-  out=${out%% *}
-  [[ "$out" =~ ^[0-9a-f]{64}$ ]] || return 1
-  printf '%s' "$out"
-}
-
-# The tree can change between `find` and `stat`, which makes the attempt fail.
-# Retry a few times so a stable tree is not left unverifiable because a single
-# cache file vanished mid-scan. If it keeps changing, the entry gets no
-# fingerprint and cleanup will refuse it.
-tree_fingerprint() {
-  local path=$1
-  local attempt out
+review_tree() {
+  local candidate=$1 metadata=$2 records=$3 attempt fp
+  local type dev ino size mtime ctime links entry
+  tree_reason=unverifiable_tree
+  tree_size=0 tree_ino="" tree_token=""
+  # Retry transient enumeration/stat races, without changing the bound.
   for attempt in 1 2 3; do
-    if out=$(tree_fingerprint_once "$path"); then
-      printf '%s' "$out"
-      return 0
-    fi
+    tree_paths "$candidate" "${4:-}" | sort -zr | stat_records > "$records" && break
+    (( attempt < 3 )) || return 1
   done
-  return 1
+  while IFS= read -r -d '' type \
+    && IFS= read -r -d '' dev \
+    && IFS= read -r -d '' ino \
+    && IFS= read -r -d '' size \
+    && IFS= read -r -d '' mtime \
+    && IFS= read -r -d '' ctime \
+    && IFS= read -r -d '' links \
+    && IFS= read -r -d '' entry; do
+    [[ "$dev" == "$HOME_DEVICE" && ( "$entry" == "$candidate" || "$entry" == "$candidate/"* ) ]] || return 1
+    case "$type" in
+      directory) manifest_dirs["$entry"]="$type:$dev:$ino" ;;
+      'regular file'|'regular empty file'|'symbolic link')
+        if [[ "$links" != 1 ]]; then
+          tree_reason=multiply_linked
+          return 1
+        fi
+        [[ "$size" =~ ^(0|[1-9][0-9]{0,14})$ ]] || return 1
+        tree_size=$((tree_size + size))
+        (( tree_size <= 999999999999999 )) || return 1
+        ;;
+      *)
+        tree_reason=special_node
+        return 1 ;;
+    esac
+    if [[ "$entry" == "$candidate" ]]; then
+      tree_ino=$ino
+    fi
+  done < "$records"
+  [[ -n "$tree_ino" && "$entry" == "$candidate" ]] || return 1
+  fp=$(sha256sum < "$records") && tree_token=$(bind_fingerprint "${fp%% *}" "$metadata")
+}
+
+bounded_output() {
+  local limit=$1 duration=$2
+  shift 2
+  /usr/bin/timeout -k 1 "$duration" "$@" 2>/dev/null | /usr/bin/head -c "$((limit + 1))"
+}
+
+bounded_interactive_output() {
+  local limit=$1 duration=$2
+  shift 2
+  # PolicyKit's text agent reads the controlling terminal. Without
+  # --foreground, timeout creates a background process group and the agent
+  # stops with SIGTTIN as soon as it reads the password.
+  /usr/bin/timeout --foreground -k 1 "$duration" "$@" 2>/dev/null | /usr/bin/head -c "$((limit + 1))"
 }
 
 parse_journal_usage() {
   local usage=$1
-  local match number unit
-  match=$(printf '%s\n' "$usage" | grep -oE '[0-9]+([.][0-9]+)?[KMGTPE]' | head -n 1)
-  if [[ -z "$match" ]]; then
-    printf '0\n'
-    return 0
-  fi
-  number=${match%?}
-  unit=${match: -1}
-  awk -v n="$number" -v u="$unit" 'BEGIN {
+  local pattern='^Archived and active journals take up ([0-9]+(\.[0-9]+)?)([BKMGTPE]) in the file system\.$'
+  [[ "$usage" =~ $pattern ]] || return 1
+  awk -v n="${BASH_REMATCH[1]}" -v u="${BASH_REMATCH[3]}" 'BEGIN {
     multiplier = 1
     if (u == "K") multiplier = 1024
     else if (u == "M") multiplier = 1024 * 1024
@@ -203,210 +460,518 @@ parse_journal_usage() {
     else if (u == "T") multiplier = 1024 * 1024 * 1024 * 1024
     else if (u == "P") multiplier = 1024 * 1024 * 1024 * 1024 * 1024
     else if (u == "E") multiplier = 1024 * 1024 * 1024 * 1024 * 1024 * 1024
+    if (n * multiplier > 9007199254740991) exit 1
     printf "%.0f", n * multiplier
   }'
 }
 
 journal_total_bytes() {
   local usage
-  usage=$(LC_ALL=C journalctl --disk-usage 2>/dev/null) || return 1
+  usage=$(bounded_output "$MAX_EXTERNAL_BYTES" 10 /usr/bin/journalctl --disk-usage) || return 1
+  (( ${#usage} <= MAX_EXTERNAL_BYTES )) || return 1
   parse_journal_usage "$usage"
 }
 
+trusted_pacman_helper() {
+  local records type owner permissions links index=0
+  records=$(/usr/bin/stat --printf='%F:%u:%a:%h\n' -- / /usr /usr/libexec /usr/share \
+    /usr/share/polkit-1 /usr/share/polkit-1/actions "$PACMAN_HELPER" "$PACMAN_ACTION" 2>/dev/null) ||
+    return 1
+  while IFS=: read -r type owner permissions links; do
+    [[ "$owner" == 0 && "$permissions" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$permissions & 022) == 0 )) || return 1
+    if (( index < 6 )); then
+      [[ "$type" == directory ]] || return 1
+    else
+      [[ "$type" == 'regular file' && "$links" == 1 ]] || return 1
+    fi
+    index=$((index + 1))
+  done <<< "$records"
+  [[ -x "$PACMAN_HELPER" &&
+     $(/usr/bin/sha256sum < "$PACMAN_HELPER") == "$PACMAN_HELPER_SHA "* &&
+     $(/usr/bin/sha256sum < "$PACMAN_ACTION") == "$PACMAN_ACTION_SHA "* ]]
+}
+
+emit_policy_scan() {
+  printf '{"protocol_version":1,"request_id":"%s","operation":"scan","category":"%s","mode":"policy","completeness":"complete","policy_ready":%s,"reason_code":"%s","visible_usage_bytes":%s,"candidate_count":%d,"size_bytes":0,"items":[%s]}\n' \
+    "$request_id" "$category" "$1" "$2" "${3:-null}" "${4:-0}" "$ITEMS_JSON"
+}
+
 scan_pacman() {
-  if ! command -v paccache >/dev/null 2>&1; then
-    printf 'paccache is not installed; install pacman-contrib.\n' >&2
+  local header path count=0 reason ready=false
+  local limit=2097152
+  if ! make_workdir; then
+    report_boundary_refusal scratch_unavailable
     return 1
   fi
-
-  local output line path size
-  if ! output=$(paccache -d -vv --nocolor 2>/dev/null); then
-    printf 'paccache dry-run failed.\n' >&2
-    return 1
-  fi
-
-  while IFS= read -r line; do
-    [[ "$line" == /* ]] || continue
-    path=$line
-    [[ -f "$path" ]] || continue
-    case "$path" in
-      *.pkg.tar*) ;;
-      *) continue ;;
+  if ! bounded_output "$limit" 60 /usr/bin/bash "$PACMAN_PREVIEW" preview > "$workdir/records"; then
+    IFS= read -r reason < "$workdir/records" || reason=preview_unverifiable
+    case "$reason" in
+      unsupported_configuration|unsupported_paccache|transaction_busy|configuration_changed|scratch_unavailable) ;;
+      *) reason=preview_unverifiable ;;
     esac
-    size=$(file_size "$path")
-    add_item "$path" "$size"
-  done <<< "$output"
-
-  emit_result "pacman" "$TOTAL" "$ITEMS_JSON"
+    emit_policy_scan false "$reason"
+    return
+  fi
+  if (( $(stat -c %s "$workdir/records") > limit )); then
+    emit_policy_scan false preview_unverifiable
+    return
+  fi
+  {
+    if ! IFS= read -r -d '' header || [[ "$header" != ready ]]; then
+      emit_policy_scan false preview_unverifiable
+      return
+    fi
+    while IFS= read -r -d '' path; do
+      if [[ "$path" != /var/cache/pacman/pkg/* || "${path#/var/cache/pacman/pkg/}" == */* ]]; then
+        ITEMS_JSON=""
+        emit_policy_scan false preview_unverifiable
+        return
+      fi
+      count=$((count + 1))
+      if (( count <= MAX_REVIEWED_ITEMS )); then
+        add_item "$path" "$(file_size "$path")"
+      fi
+    done
+  } < "$workdir/records"
+  if [[ -n "$path" ]]; then
+    ITEMS_JSON=""
+    emit_policy_scan false preview_unverifiable
+    return
+  fi
+  reason=no_candidates
+  if (( count > 0 )); then
+    reason=helper_unavailable
+    if [[ -x /usr/bin/pkexec ]] && trusted_pacman_helper; then
+      ready=true reason=ready
+    fi
+  fi
+  emit_policy_scan "$ready" "$reason" null "$count"
 }
 
 scan_journal() {
-  if ! command -v journalctl >/dev/null 2>&1; then
-    printf 'journalctl is not installed.\n' >&2
+  local usage ready=false reason=tool_unavailable
+  usage=$(journal_total_bytes) || usage=null
+  if [[ -x /usr/bin/journalctl && -x /usr/bin/pkexec ]]; then
+    ready=true reason=ready
+  fi
+  emit_policy_scan "$ready" "$reason" "$usage"
+}
+
+scan_reviewed() {
+  local category=$1 CATEGORY_ROOT=$2
+  local BOUNDARY_PATHS BOUNDARY_RECORDS BOUNDARY_REASON HOME_DEVICE MOUNT_SNAPSHOT
+  local path metadata entries enumerator scan_reason="" count=0 root_state=available rc=0
+  local tree_reason tree_size tree_ino tree_token eligibility
+  local -A manifest_dirs
+  if ! capture_boundary; then
+    if [[ "$BOUNDARY_REASON" == unsafe_root ]] && category_is_absent; then
+      root_state=absent
+      emit_result "$category" 0 ""
+      return 0
+    fi
+    report_boundary_refusal "$BOUNDARY_REASON"
+    return 1
+  fi
+  if ! boundary_is_current; then
+    report_boundary_refusal root_changed
     return 1
   fi
 
-  local usage total excess row size path accumulated=0
-  if ! usage=$(LC_ALL=C journalctl --disk-usage 2>/dev/null); then
-    printf 'journalctl --disk-usage failed.\n' >&2
+  if ! make_workdir; then
+    report_boundary_refusal scratch_unavailable
     return 1
   fi
-  total=$(parse_journal_usage "$usage")
-
-  if (( total <= JOURNAL_TARGET_BYTES )); then
-    emit_result "journal" 0 ""
-    return 0
+  if [[ "$category" == cache ]]; then
+    cache_scan_paths > "$workdir/paths" || rc=$?
+    if (( rc != 0 )); then
+      scan_reason=enumeration_failed
+      (( rc != 65 )) || scan_reason=scan_limit
+      report_boundary_refusal "$scan_reason"
+      return 1
+    fi
+    exec {entries}< "$workdir/paths"
+  else
+    exec {entries}< <(timeout -k 1 15 find "$CATEGORY_ROOT" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+    enumerator=$!
   fi
-
-  excess=$((total - JOURNAL_TARGET_BYTES))
-
-  # journalctl has no dry-run mode for --vacuum-size. Preview the archived
-  # journal files it would remove, oldest first, until the target is reached.
-  # Only rotated files (those with an @ in the name) are eligible; active
-  # system.journal / user-UID.journal files are not.
-  while IFS= read -r -d '' row; do
-    row=${row#* }
-    size=${row%% *}
-    path=${row#* }
-    case "${path##*/}" in
-      *@*.journal|*@*.journal~) ;;
-      *) continue ;;
-    esac
-    (( accumulated >= excess )) && break
-    add_item "$path" "$size"
-    accumulated=$((accumulated + size))
-  done < <(find /run/log/journal /var/log/journal -type f \
-    \( -name '*.journal' -o -name '*.journal~' \) \
-    -printf '%T@ %s %p\0' 2>/dev/null | sort -z -n)
-
-  emit_result "journal" "$TOTAL" "$ITEMS_JSON"
+  while IFS= read -r -d '' path; do
+    if ! boundary_is_current; then
+      scan_reason=root_changed
+      break
+    fi
+    count=$((count + 1))
+    if (( count > MAX_REVIEWED_ITEMS )); then
+      scan_reason=scan_limit
+      break
+    fi
+    if ! displayable_path "$path"; then
+      scan_reason=unsupported_filename_encoding
+      break
+    fi
+    if [[ "$category" == cache ]]; then
+      scan_cache_item "$path"
+      continue
+    fi
+    tree_reason=metadata_unverifiable tree_size=0 tree_ino=0 tree_token="" eligibility=blocked
+    manifest_dirs=()
+    if metadata=$(sidecar_state "$path") && review_tree "$path" "$metadata" "$workdir/records"; then
+      eligibility=eligible
+      tree_reason=reviewed
+    else
+      tree_size=0 tree_ino=0 tree_token=""
+    fi
+    add_item "$path" "$tree_size" "${tree_ino:-0}" "$tree_token" "$eligibility" "$tree_reason"
+  done <&"$entries"
+  exec {entries}<&-
+  if [[ "$category" == trash ]] && ! wait "$enumerator"; then
+    scan_reason=${scan_reason:-enumeration_failed}
+  fi
+  if [[ -n "$scan_reason" ]] || ! boundary_is_current; then
+    report_boundary_refusal "${scan_reason:-root_changed}"
+    return 1
+  fi
+  emit_result "$category" "$TOTAL" "$ITEMS_JSON"
 }
 
-scan_trash() {
-  local path size ino tree
-  if [[ -d "$TRASH_FILES" ]]; then
+cache_scan_paths() {
+  local path count=0 top_count=0
+  timeout -k 1 15 find "$CACHE_ROOT" -mindepth 1 -maxdepth 1 -print0 2>/dev/null |
     while IFS= read -r -d '' path; do
-      size=$(path_size "$path")
-      ino=$(path_inode "$path")
-      tree=$(tree_fingerprint "$path") || tree=""
-      add_item "$path" "$size" "$ino" "$tree"
-    done < <(find "$TRASH_FILES" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
-  fi
-  emit_result "trash" "$TOTAL" "$ITEMS_JSON"
+      (( ++top_count <= MAX_REVIEWED_ITEMS )) || return 65
+      if [[ ( "$path" == "$CACHE_ROOT/thumbnails" || "$path" == "$CACHE_ROOT/yay" ||
+              "$path" == "$CACHE_ROOT/mise" ) && -d "$path" && ! -L "$path" && -O "$path" ]]; then
+        boundary_is_current || return 1
+        timeout -k 1 15 find "$path" -mindepth 1 -maxdepth 1 -print0 2>/dev/null || return 1
+      else
+        printf '%s\0' "$path"
+      fi
+    done | while IFS= read -r -d '' path; do
+      (( ++count <= MAX_REVIEWED_ITEMS )) || return 65
+      printf '%s\0' "$path"
+    done
 }
 
-scan_cache() {
-  local path name size ino tree
-  if [[ -d "$CACHE_ROOT" ]]; then
-    while IFS= read -r -d '' path; do
-      name=${path##*/}
-      case "$name" in
-        omarchy|quickshell) continue ;;
-      esac
-      size=$(path_size "$path")
-      ino=$(path_inode "$path")
-      tree=$(tree_fingerprint "$path") || tree=""
-      add_item "$path" "$size" "$ino" "$tree"
-    done < <(find "$CACHE_ROOT" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
-  fi
-  emit_result "cache" "$TOTAL" "$ITEMS_JSON"
+cache_group_type() {
+  case "$1" in
+    yay/*) if [[ "$1" =~ $YAY_PACKAGE_DIR ]]; then printf yay; fi ;;
+    *) printf '%s' "${CACHE_GROUPS[$1]-}" ;;
+  esac
 }
 
-# True when every ancestor of `entry` between `root` and the entry is still a
-# real directory (not a symlink). This keeps path-based deletion inside the
-# reviewed tree if a parent was swapped for a symlink after enumeration. The
-# root entry itself is checked by its own recorded identity instead.
-ancestors_are_real_dirs() {
-  local root=$1
-  local entry=$2
-  local parent
+cache_policy() {
+  cache_type=$(cache_group_type "$1")
+  case "$1" in
+    omarchy|quickshell) cache_reason=protected_cache ;;
+    thumbnails) cache_reason=thumbnail_unverified ;;
+    thumbnails/*) cache_reason=thumbnail_layout_unsupported
+      [[ -z "$cache_type" ]] || cache_reason=thumbnail_unverified ;;
+    fontconfig) cache_reason=fontconfig_unverified ;;
+    yay/*) cache_reason=yay_no_candidates ;;
+    mise/node|mise/python) cache_reason=mise_no_candidates ;;
+    mise|mise/*) cache_reason=mise_layout_unsupported ;;
+    *) cache_reason=unknown_cache ;;
+  esac
+}
 
-  [[ "$entry" == "$root" ]] && return 0
-  [[ -d "$root" && ! -L "$root" ]] || return 1
-  parent=${entry%/*}
-  while [[ "$parent" != "$root" ]]; do
-    [[ -d "$parent" && ! -L "$parent" ]] || return 1
-    parent=${parent%/*}
-    [[ -n "$parent" ]] || return 1
+developer_layout_supported() {
+  local path setting
+  [[ "$1" == mise ]] || return 0
+  [[ -z "${MISE_CACHE_DIR:-}" || "${MISE_CACHE_DIR%/}" == "$CACHE_ROOT/mise" ]] || return 1
+  [[ -z "${MISE_CACHE_PRUNE_AGE:-}" || "$MISE_CACHE_PRUNE_AGE" == 30d ]] || return 1
+  for setting in MISE_CONFIG_DIR MISE_DATA_DIR MISE_STATE_DIR MISE_INSTALLS_DIR \
+                 MISE_INSTALL_STORE_DIR MISE_DOWNLOADS_DIR MISE_PLUGINS_DIR MISE_TASK_CACHE_DIR \
+                 MISE_GLOBAL_CONFIG_FILE MISE_SYSTEM_CONFIG_FILE; do
+    path=${!setting:-}
+    [[ -n "$path" ]] || continue
+    path=$(realpath -m -- "$path") || return 1
+    [[ "$path" != / && "$path/" != "$CACHE_ROOT/"* && "$CACHE_ROOT/" != "$path/"* ]] || return 1
   done
-  return 0
+}
+
+yay_git_records() {
+  local git=$1/.git records kind owner permissions links _
+  [[ ! -L "$git" && -d "$git" && -O "$git" ]] &&
+    [[ ! -e "$git/index.lock" && ! -L "$git/index.lock" &&
+       ! -e "$git/commondir" && ! -L "$git/commondir" ]] || return 1
+  records=$(stat --printf='%F:%u:%a:%h:%d:%i:%s:%y:%z\n' -- \
+    "$git" "$git/index" "$git/config" 2>/dev/null) || return 1
+  while IFS=: read -r kind owner permissions links _; do
+    [[ "$owner" == "$EUID" && "$permissions" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$permissions & 022) == 0 )) || return 1
+    [[ "$kind" == directory || ( "$kind" == 'regular file' && "$links" == 1 ) ]] || return 1
+  done <<< "$records"
+  [[ -f "$git/index" && ! -L "$git/index" && -f "$git/config" && ! -L "$git/config" ]] || return 1
+  printf '%s' "$records"
+}
+
+cache_environment_supported() {
+  local path cache_home=${XDG_CACHE_HOME:-$CACHE_ROOT}
+  # Only the default cache location is reviewed. Do not confuse a custom
+  # configuration, state or data location overlapping it with disposable cache.
+  [[ "$cache_home" != /* || "${cache_home%/}" == "$CACHE_ROOT" ]] || return 1
+  local config=${XDG_CONFIG_HOME:-} state=${XDG_STATE_HOME:-} data=${XDG_DATA_HOME:-}
+  [[ "$config" == /* ]] || config=$HOME_DIR/.config
+  [[ "$state" == /* ]] || state=$HOME_DIR/.local/state
+  [[ "$data" == /* ]] || data=$HOME_DIR/.local/share
+  for path in "$config" "$state" "$data"; do
+    path=$(realpath -m -- "$path" 2>/dev/null) || return 1
+    [[ "$path" != / && "$path/" != "$CACHE_ROOT/"* && "$CACHE_ROOT/" != "$path/"* ]] || return 1
+  done
+}
+
+# Bound and sum logical bytes for inspection without following links. Count
+# each linked inode once within the row. An incomplete walk has no estimate.
+inspect_size() {
+  local kind dev ino size mtime ctime links entry bytes=0 key
+  local -A seen=()
+  tree_paths "$1" | stat_records | {
+    while IFS= read -r -d '' kind \
+      && IFS= read -r -d '' dev \
+      && IFS= read -r -d '' ino \
+      && IFS= read -r -d '' size \
+      && IFS= read -r -d '' mtime \
+      && IFS= read -r -d '' ctime \
+      && IFS= read -r -d '' links \
+      && IFS= read -r -d '' entry; do
+      [[ "$dev" == "$HOME_DEVICE" ]] || return 1
+      case "$kind" in
+        'regular file'|'regular empty file'|'symbolic link') ;;
+        *) continue ;;
+      esac
+      key=$dev:$ino
+      [[ -z "${seen[$key]-}" ]] || continue
+      seen["$key"]=1
+      [[ "$size" =~ ^(0|[1-9][0-9]{0,14})$ ]] || return 1
+      bytes=$((bytes + size))
+      (( bytes <= 999999999999999 )) || return 1
+    done
+    printf '%s' "$bytes"
+  }
+}
+
+mise_access_times_supported() {
+  local mount options nearest="" nearest_options=""
+  # The reviewed cache paths cannot cross a mount under HOME. Use the
+  # deepest covering mount in the same snapshot used by the review boundary.
+  while IFS=' ' read -r _ _ _ _ mount options _; do
+    printf -v mount '%b' "$mount"
+    if [[ "$CATEGORY_ROOT/" == "${mount%/}/"* ]] && (( ${#mount} > ${#nearest} )); then
+      nearest=$mount
+      nearest_options=$options
+    fi
+  done <<< "$MOUNT_SNAPSHOT"
+  [[ -n "$nearest" && ",$nearest_options," != *,noatime,* ]]
+}
+
+review_cache_group() {
+  local candidate=$1 type=$2 records=$3 path size atime selected=0 digest directory_modes kind owner permissions depth=
+  local yay_evidence_digest=""
+  cache_count=0 cache_excluded=null
+  tree_reason=unsupported_cache_location
+  cache_environment_supported || return 1
+  developer_layout_supported "$type" || return 1
+  if [[ "$type" == mise ]] && ! mise_access_times_supported; then
+    tree_reason=mise_atime_unavailable
+    return 1
+  fi
+  tree_reason=unsafe_cache_group
+  directory_modes=$(stat --printf='%F:%u:%a\n' -- "$CACHE_ROOT" "$CATEGORY_ROOT" "$candidate" 2>/dev/null) ||
+    return 1
+  while IFS=: read -r kind owner permissions; do
+    [[ "$kind" == directory && "$owner" == "$EUID" && "$permissions" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$permissions & 022) == 0 )) || return 1
+  done <<< "$directory_modes"
+  if [[ ! -x /usr/bin/python3 || ! -f "$CACHE_FORMAT" || ! -r "$CACHE_FORMAT" ]]; then
+    tree_reason=cache_verifier_unavailable
+    return 1
+  fi
+  case "$type" in
+    yay)
+      tree_reason=yay_checkout_unverified
+      yay_git_snapshot=$(yay_git_records "$candidate") || return 1
+      depth=direct
+      ;;
+    mise) depth=direct ;;
+  esac
+  review_tree "$candidate" "$type" "$records" "$depth" || return 1
+  if ! boundary_is_current; then
+    tree_reason=root_changed
+    return 1
+  fi
+  if ! timeout -k 1 15 /usr/bin/python3 -I "$CACHE_FORMAT" "$type" "$candidate" \
+       "$workdir" < "$records" > "$workdir/approved" 2>/dev/null; then
+    tree_reason=unverifiable_tree
+    if [[ "$type" == yay || "$type" == mise ]]; then tree_reason=developer_check_unavailable; fi
+    return 1
+  fi
+  while IFS= read -r -d '' path && IFS= read -r -d '' size; do
+    if [[ "${path%/*}" != "$candidate" || ! "$size" =~ ^(0|[1-9][0-9]{0,14})$ ]]; then
+      tree_reason=unverifiable_tree
+      return 1
+    fi
+    atime=1
+    if [[ "$type" == mise ]] &&
+       { ! IFS= read -r -d '' atime || [[ ! "$atime" =~ ^-?[0-9]+$ ]]; }; then
+      tree_reason=unverifiable_tree
+      return 1
+    fi
+    approved["$path"]=$atime
+    selected=$((selected + size))
+    cache_count=$((cache_count + 1))
+  done < "$workdir/approved"
+  if [[ -z "$depth" ]]; then cache_excluded=$((tree_size - selected)); fi
+  if (( cache_count == 0 )); then
+    tree_reason=$cache_reason
+    return 1
+  fi
+  tree_size=$selected
+  if [[ "$type" == yay ]]; then
+    tree_reason=yay_checkout_unverified
+    [[ $(yay_git_records "$candidate") == "$yay_git_snapshot" ]] &&
+      yay_evidence_digest=$(sha256sum < "$workdir/yay-evidence") || return 1
+  fi
+  digest=$(sha256sum < "$workdir/approved") &&
+    tree_token=$(bind_fingerprint "$tree_token" "${digest%% *}${yay_evidence_digest%% *}$yay_git_snapshot")
+}
+
+scan_cache_item() {
+  local path=$1
+  local cache_type cache_reason cache_count cache_excluded yay_git_snapshot=""
+  local tree_reason tree_size tree_ino tree_token estimate
+  local -A manifest_dirs=() approved=()
+  cache_policy "${path#"$CACHE_ROOT"/}"
+  [[ "$cache_reason" != protected_cache ]] || return 0
+  if [[ "${path%/*}" != "$CATEGORY_ROOT" ]]; then
+    local CATEGORY_ROOT=${path%/*}
+    local BOUNDARY_PATHS BOUNDARY_RECORDS BOUNDARY_REASON HOME_DEVICE MOUNT_SNAPSHOT
+    if ! capture_boundary; then
+      add_item "$path" null 0 "" blocked "$BOUNDARY_REASON" "$cache_type"
+      return
+    fi
+    if ! boundary_is_current; then
+      add_item "$path" null 0 "" blocked root_changed "$cache_type"
+      return
+    fi
+  fi
+  if [[ -n "$cache_type" ]]; then
+    if review_cache_group "$path" "$cache_type" "$workdir/records"; then
+      if boundary_is_current; then
+        add_item "$path" "$tree_size" "$tree_ino" "$tree_token" eligible reviewed "$cache_type" "$cache_excluded"
+      else
+        add_item "$path" null 0 "" blocked root_changed "$cache_type"
+      fi
+      return
+    fi
+    cache_reason=$tree_reason
+  fi
+  if [[ "$cache_reason" == thumbnail_unverified || "$cache_reason" == fontconfig_unverified ]] &&
+     [[ -n "$cache_type" && "$cache_excluded" != null ]]; then
+    estimate=$cache_excluded
+  else
+    estimate=$(inspect_size "$path") || estimate=null
+  fi
+  boundary_is_current || estimate=null
+  add_item "$path" "$estimate" 0 "" inspect-only "$cache_reason" "$cache_type"
+}
+
+# Match parent directories inside the candidate against the verified manifest.
+# Bash resolves each pathname again when it calls unlink/rmdir.
+manifest_parents_are_current() {
+  local path=$1 parent observed expected="" identities=()
+  [[ "$path" == "$candidate" ]] && return 0
+  parent=${path%/*}
+  while [[ "$parent" == "$candidate" || "$parent" == "$candidate/"* ]]; do
+    [[ -n "${manifest_dirs[$parent]-}" ]] || return 1
+    identities+=("$parent")
+    expected+="${manifest_dirs[$parent]}"$'\n'
+    parent=${parent%/*}
+  done
+  observed=$(LC_ALL=C stat --printf='%F:%d:%i\n' -- "${identities[@]}" 2>/dev/null) &&
+    [[ "$observed"$'\n' == "$expected" ]]
 }
 
 # Remove the private enumeration directory. It contains only the manifest and
 # record files, so no recursive deletion is needed even for the temporary state.
 cleanup_manifest_tmp() {
   local dir=$1
-  rm -f -- "$dir/manifest" "$dir/records" 2>/dev/null
+  rm -f -- "$dir/records" "$dir/approved" "$dir/paths" "$dir/yay-evidence" 2>/dev/null
   rmdir -- "$dir" 2>/dev/null
 }
 
-# Remove one reviewed entry. Prints the number of bytes freed on stdout.
-# Returns 0 when the entry was fully or partially cleaned, 1 when it was
-# refused.
-#
-# The tree is enumerated once. That enumeration is fingerprinted and compared
-# with the reviewed fingerprint, then every entry is re-checked against the
-# identity recorded in that same enumeration immediately before it is removed.
-# A file or symlink replaced at a reviewed path is therefore preserved, and
-# content added after enumeration is never in the record list at all.
+make_workdir() {
+  workdir=$(mktemp -d "/proc/$$/fd/$LOCK_FD/review.XXXXXXXX" 2>/dev/null) || return 1
+  trap 'cleanup_manifest_tmp "$workdir"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+# Keep the single verified manifest for the children-first removal pass.
+# Results are written into the caller's outcome fields, not inferred from bytes.
 remove_reviewed_entry() {
-  local path=$1
+  local candidate=$1
   local expected_size=$2
   local expected_fp=$3
-  local tmp manifest records fp entry remaining freed=0 skipped=0
-  local type dev ino size mtime ctime expected current
-
-  if [[ ! "$expected_fp" =~ ^[0-9a-f]{64}$ ]]; then
-    printf 'Refusing %s: no reviewed tree fingerprint is available\n' "$path" >&2
-    return 1
+  local metadata=$4
+  local expected_ino=$5
+  local records=$workdir/records entry removed=0 root_removed=0 skipped=0 mutation_failed=0 uncertain=0
+  local type dev ino size mtime ctime links expected current observed rc format
+  local tree_reason tree_size tree_ino tree_token evidence_reason
+  local cache_count=0 cache_excluded yay_git_snapshot=""
+  local -A manifest_dirs=() approved=() yay_removed_archives=()
+  local review=review_tree
+  if [[ "$category" == cache ]]; then
+    review=review_cache_group
+  fi
+  if ! "$review" "$candidate" "$metadata" "$records"; then
+    item_reason=$tree_reason
+    return
+  fi
+  if [[ "$tree_token" != "$expected_fp" || "$tree_size" != "$expected_size" || "$tree_ino" != "$expected_ino" ]]; then
+    item_reason=snapshot_changed
+    return
   fi
 
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/reviewcleaner.XXXXXXXX") || {
-    printf 'Could not create a temporary directory for %s\n' "$path" >&2
-    return 1
-  }
-  manifest="$tmp/manifest"
-  records="$tmp/records"
-
-  if ! find "$path" -xdev -mindepth 0 -print0 > "$manifest" 2>/dev/null; then
-    printf 'Refusing %s: could not read the reviewed tree\n' "$path" >&2
-    cleanup_manifest_tmp "$tmp"
-    return 1
-  fi
-
-  # One stat per enumerated path. `sort -zr` orders children before parents,
-  # which is also the deletion order. Any path that disappears between
-  # enumeration and stat makes xargs fail, and the entry is refused.
-  if ! LC_ALL=C TZ=UTC sort -zr -- "$manifest" 2>/dev/null \
-    | stat_records > "$records"; then
-    printf 'Refusing %s: could not verify the reviewed tree\n' "$path" >&2
-    cleanup_manifest_tmp "$tmp"
-    return 1
-  fi
-
-  if ! fp=$(sha256sum < "$records" 2>/dev/null); then
-    printf 'Refusing %s: could not verify the reviewed tree\n' "$path" >&2
-    cleanup_manifest_tmp "$tmp"
-    return 1
-  fi
-  fp=${fp%% *}
-  if [[ "$fp" != "$expected_fp" ]]; then
-    printf 'Refusing %s: its contents changed after the review\n' "$path" >&2
-    cleanup_manifest_tmp "$tmp"
-    return 1
-  fi
-
-  # Delete exactly the recorded entries, children before parents, and only
-  # while each one still has the identity that was just fingerprinted.
   while IFS= read -r -d '' type \
     && IFS= read -r -d '' dev \
     && IFS= read -r -d '' ino \
     && IFS= read -r -d '' size \
     && IFS= read -r -d '' mtime \
     && IFS= read -r -d '' ctime \
+    && IFS= read -r -d '' links \
     && IFS= read -r -d '' entry; do
-    # Never traverse a parent that changed into a symlink after enumeration.
-    if ! ancestors_are_real_dirs "$path" "$entry"; then
+    if [[ "$category" == cache && -z "${approved[$entry]-}" ]]; then
+      continue
+    fi
+    if ! boundary_is_current; then
+      item_reason=root_changed
+      break
+    fi
+    if [[ "$category" == trash ]] &&
+       { ! observed=$(sidecar_state "$candidate") || [[ "$observed" != "$metadata" ]]; }; then
+      item_reason=metadata_changed
+      break
+    fi
+    if [[ "$metadata" == yay ]]; then
+      case "$entry" in
+        *.pkg.tar.gz|*.pkg.tar.xz|*.pkg.tar.zst) evidence_reason=yay_retention_changed ;;
+        *) evidence_reason=yay_log_eligibility_changed ;;
+      esac
+      if ! timeout -k 1 5 /usr/bin/python3 -I "$CACHE_FORMAT" yay-recheck \
+           "$candidate" "$workdir" "${entry##*/}" "${!yay_removed_archives[@]}" 2>/dev/null; then
+        item_reason=$evidence_reason
+        break
+      fi
+      if ! boundary_is_current; then
+        item_reason=root_changed
+        break
+      fi
+      if [[ $(yay_git_records "$candidate") != "$yay_git_snapshot" ]]; then
+        item_reason=yay_checkout_unverified
+        break
+      fi
+    fi
+    if ! manifest_parents_are_current "$entry"; then
       skipped=1
       continue
     fi
@@ -414,72 +979,91 @@ remove_reviewed_entry() {
     if [[ "$type" == "directory" ]]; then
       # A directory's size, mtime, and ctime legitimately change as its
       # reviewed children are removed; its identity must not.
+      format='%F\n%d\n%i'
       expected=$type$'\n'$dev$'\n'$ino
-      current=$(TZ=UTC LC_ALL=C stat --printf='%F\n%d\n%i' -- "$entry" 2>/dev/null) || current=""
-      if [[ "$current" != "$expected" ]]; then
-        skipped=1
-        continue
-      fi
-      rmdir -- "$entry" 2>/dev/null || skipped=1
     else
-      expected=$type$'\n'$dev$'\n'$ino$'\n'$size$'\n'$mtime$'\n'$ctime
-      current=$(TZ=UTC LC_ALL=C stat --printf='%F\n%d\n%i\n%s\n%y\n%z' -- "$entry" 2>/dev/null) || current=""
-      if [[ "$current" != "$expected" ]]; then
-        skipped=1
-        continue
+      format='%F\n%d\n%i\n%s\n%y\n%z\n%h'
+      expected=$type$'\n'$dev$'\n'$ino$'\n'$size$'\n'$mtime$'\n'$ctime$'\n'$links
+    fi
+    if ! current=$(TZ=UTC stat --printf="$format" -- "$entry" 2>/dev/null) ||
+       [[ "$current" != "$expected" ]]; then
+      skipped=1
+      continue
+    fi
+    if ! mounts_unchanged; then
+      item_reason=mount_boundary
+      break
+    fi
+    if [[ "$metadata" == yay && "$evidence_reason" == yay_retention_changed &&
+          ( -e "$entry.sig" || -L "$entry.sig" ) ]]; then
+      item_reason=yay_checkout_unverified
+      break
+    fi
+    if [[ "$metadata" == mise && $(stat -c '%X' -- "$entry" 2>/dev/null) != "${approved[$entry]}" ]]; then
+      skipped=1
+      continue
+    fi
+    rc=0
+    if [[ "$type" == directory ]]; then
+      rmdir -- "$entry" 2>/dev/null || rc=$?
+    else
+      unlink -- "$entry" 2>/dev/null || rc=$?
+    fi
+    if (( rc != 0 )); then
+      if (( rc > 128 )) || ! boundary_is_current ||
+         ! current=$(TZ=UTC stat --printf="$format" -- "$entry" 2>/dev/null) ||
+         [[ "$current" != "$expected" ]]; then
+        uncertain=1
+        item_reason=entry_changed_or_removal_failed
+        break
       fi
-      rm -f -- "$entry" 2>/dev/null || skipped=1
+      mutation_failed=1
+      continue
+    fi
+    if [[ "$type" != directory ]]; then
+      item_bytes=$((item_bytes + size))
+    fi
+    if [[ "$metadata" == yay && "$evidence_reason" == yay_retention_changed ]]; then
+      yay_removed_archives["${entry##*/}"]=1
+    fi
+    removed=$((removed + 1))
+    if [[ "$entry" == "$candidate" ]]; then
+      root_removed=1
     fi
   done < "$records"
 
-  cleanup_manifest_tmp "$tmp"
-
-  if [[ -e "$path" || -L "$path" ]]; then
-    remaining=$(path_size "$path")
-    if (( expected_size > remaining )); then
-      freed=$((expected_size - remaining))
-    fi
-    if (( skipped )); then
-      printf 'Partially cleaned %s: content that was added or replaced after enumeration was left in place.\n' "$path" >&2
-    else
-      printf 'Partially cleaned %s: some reviewed entries could not be removed.\n' "$path" >&2
-    fi
-  else
-    freed=$expected_size
+  if [[ "$category" == cache ]] && (( removed == cache_count )); then
+    root_removed=1
   fi
-
-  printf '%s' "$freed"
-  return 0
+  if (( uncertain )); then
+    item_status=uncertain
+  elif [[ "$item_reason" == none ]] && (( ! skipped && ! mutation_failed && root_removed )); then
+    item_status=removed
+    return
+  elif (( removed > 0 )); then
+    item_status=partial
+  elif (( mutation_failed )); then
+    item_status=failed
+  fi
+  if [[ "$item_reason" == none ]]; then
+    item_reason=entry_changed_or_removal_failed
+  fi
 }
 
-# Delete only the entries the user reviewed. The QML side passes the reviewed
-# snapshot as path/size/inode/tree quadruplets. An entry is removed only when
-# it is a direct child of the category root and still matches the full tree
-# fingerprint captured at scan time. Anything else is skipped with a
-# diagnostic, so items that appeared (or changed) after the confirmation list
-# was built are left alone.
-clean_reviewed() {
-  local category=$1
-  local root=$2
-  shift 2
-
-  local path expected_size expected_ino expected_fp name info freed_entry
-  local freed=0 removed=0 refused=0
-
-  if (( $# == 0 )); then
-    emit_result "$category" 0 ""
-    return 0
-  fi
-
+validate_review_request() {
+  local path name expected_size expected_ino expected_fp arg bytes=0
+  local -A seen=()
   if (( $# % 4 != 0 )); then
-    printf 'Malformed cleanup request: expected path/size/inode/tree quadruplets.\n' >&2
     return 2
   fi
 
   if (( $# / 4 > MAX_REVIEWED_ITEMS )); then
-    printf 'Cleanup request has too many entries (limit %d).\n' "$MAX_REVIEWED_ITEMS" >&2
     return 2
   fi
+  for arg; do
+    bytes=$((bytes + ${#arg} + 1))
+    (( bytes <= MAX_REQUEST_BYTES )) || return 2
+  done
 
   while (( $# >= 4 )); do
     path=$1
@@ -488,106 +1072,194 @@ clean_reviewed() {
     expected_fp=$4
     shift 4
 
-    if [[ "$path" != "$root"/* || "${path#"$root"/}" == */* || -z "${path#"$root"/}" ]]; then
-      printf 'Refusing %s: not a direct child of %s\n' "$path" "$root" >&2
-      refused=$((refused + 1))
-      continue
+    if [[ "$path" != "$CATEGORY_ROOT/"* || -z "${path#"$CATEGORY_ROOT"/}" ]] ||
+       ! displayable_path "$path"; then
+      return 2
     fi
 
-    name=${path##*/}
+    name=${path#"$CATEGORY_ROOT"/}
+    if [[ "$name" == */* ]]; then
+      [[ "$category" == cache && -n "$(cache_group_type "$name")" ]] || return 2
+    fi
     case "$name" in
       .|..)
-        printf 'Refusing %s: invalid entry name\n' "$path" >&2
-        refused=$((refused + 1))
-        continue
+        return 2
         ;;
     esac
-    if [[ "$category" == "cache" ]]; then
-      case "$name" in
-        omarchy|quickshell)
-          printf 'Refusing %s: excluded cache directory\n' "$path" >&2
-          refused=$((refused + 1))
-          continue
-          ;;
-      esac
+    # Validate all request fields before mutating anything. Capping each
+    # estimate also keeps a full request's byte sum in Bash's integer range.
+    if [[ ! "$expected_size" =~ ^(0|[1-9][0-9]{0,14})$ || ! "$expected_ino" =~ ^[1-9][0-9]{0,19}$ ||
+          ! "$expected_fp" =~ ^[0-9a-f]{64}$ || -n "${seen[$path]-}" ]]; then
+      return 2
     fi
+    seen["$path"]=1
+  done
+}
 
-    if [[ ! -e "$path" && ! -L "$path" ]]; then
-      printf 'Skipping %s: it no longer exists\n' "$path" >&2
-      refused=$((refused + 1))
-      continue
+remove_reviewed_sidecar() {
+  local path=$1 expected=$2 observed info
+  [[ "$expected" != absent ]] || return 0
+  info=$TRASH_INFO/${path##*/}.trashinfo
+  # A successful payload unlink/rmdir is necessary, but the name must still
+  # be absent. Distinguish absence from other errors.
+  if ! boundary_is_current || observed=$(LC_ALL=C stat -- "$path" 2>&1) ||
+     [[ "$observed" != *': No such file or directory' ]]; then
+    return 1
+  fi
+  if ! observed=$(sidecar_state "$path") || [[ "$observed" != "$expected" ]] ||
+     ! boundary_is_current; then
+    return 1
+  fi
+  unlink -- "$info" 2>/dev/null || return 2
+}
+
+emit_cleanup() {
+  printf '{"protocol_version":1,"request_id":"%s","operation":"clean","category":"%s","status":"%s","reason_code":"%s","estimated_removed_bytes":%d,"counts":{"removed":%d,"skipped":%d,"partial":%d,"failed":%d,"uncertain":%d},"outcomes":[%s]}\n' \
+    "$request_id" "$category" "$1" "$2" "${estimated:-0}" \
+    "${counts[removed]}" "${counts[skipped]}" "${counts[partial]}" \
+    "${counts[failed]}" "${counts[uncertain]}" "${outcomes:-}"
+}
+
+clean_cache_item() {
+  local path=$1 cache_type cache_reason CATEGORY_ROOT=${1%/*}
+  local BOUNDARY_PATHS BOUNDARY_RECORDS BOUNDARY_REASON HOME_DEVICE MOUNT_SNAPSHOT
+  cache_policy "${path#"$CACHE_ROOT"/}"
+  if [[ -z "$cache_type" ]]; then
+    item_reason=$cache_reason
+  elif ! capture_boundary; then
+    item_reason=$BOUNDARY_REASON
+  elif ! boundary_is_current; then
+    item_reason=root_changed
+  else
+    remove_reviewed_entry "$path" "$2" "$3" "$cache_type" "$4"
+  fi
+}
+
+clean_reviewed() {
+  local category=$1 CATEGORY_ROOT=$2
+  shift 2
+  local BOUNDARY_PATHS BOUNDARY_RECORDS BOUNDARY_REASON HOME_DEVICE MOUNT_SNAPSHOT
+  local path expected_size expected_ino expected_fp metadata item_reason item_status item_bytes
+  local estimated=0 index=0 outcomes="" status rc root_invalid=0
+
+  if ! validate_review_request "$@"; then
+    emit_cleanup refused invalid_request
+    return 2
+  fi
+  if ! capture_boundary; then
+    if [[ "$BOUNDARY_REASON" == unsafe_root ]] && category_is_absent; then
+      BOUNDARY_REASON=category_absent
     fi
+    report_boundary_refusal "$BOUNDARY_REASON"
+    return 1
+  fi
+  if ! make_workdir; then
+    emit_cleanup failed scratch_unavailable
+    return 1
+  fi
 
-    if [[ ! "$expected_size" =~ ^[0-9]+$ || ! "$expected_ino" =~ ^[0-9]+$ ]]; then
-      printf 'Refusing %s: malformed review snapshot\n' "$path" >&2
-      refused=$((refused + 1))
-      continue
-    fi
-
-    if [[ $(path_inode "$path") != "$expected_ino" ]]; then
-      printf 'Refusing %s: it was replaced after the review\n' "$path" >&2
-      refused=$((refused + 1))
-      continue
-    fi
-
-    if freed_entry=$(remove_reviewed_entry "$path" "$expected_size" "$expected_fp"); then
-      freed=$((freed + freed_entry))
-      removed=$((removed + 1))
-      if [[ "$category" == "trash" && ! -e "$path" && ! -L "$path" ]]; then
-        info="$TRASH_INFO/$name.trashinfo"
-        if [[ -f "$info" && "$info" == "$TRASH_INFO"/* ]]; then
-          rm -f -- "$info" || printf 'Could not remove %s\n' "$info" >&2
+  while (( $# >= 4 )); do
+    path=$1 expected_size=$2 expected_ino=$3 expected_fp=$4
+    shift 4
+    item_status=skipped item_reason=none item_bytes=0
+    if (( root_invalid )) || ! boundary_is_current; then
+      item_reason=root_changed
+    elif [[ "$category" == cache ]]; then
+      clean_cache_item "$path" "$expected_size" "$expected_fp" "$expected_ino"
+    elif ! metadata=$(sidecar_state "$path"); then
+      item_reason=metadata_unverifiable
+    else
+      remove_reviewed_entry "$path" "$expected_size" "$expected_fp" "$metadata" "$expected_ino"
+      if [[ "$item_status" == removed ]]; then
+        rc=0
+        remove_reviewed_sidecar "$path" "$metadata" || rc=$?
+        if (( rc == 2 )); then
+          item_status=uncertain item_reason=sidecar_removal_uncertain
+        elif (( rc == 1 )); then
+          item_status=partial item_reason=sidecar_retained
         fi
       fi
-    else
-      refused=$((refused + 1))
     fi
+    if [[ "$item_reason" == root_changed || "$item_reason" == mount_boundary ]]; then
+      root_invalid=1
+    fi
+    counts[$item_status]=$((counts[$item_status] + 1))
+    estimated=$((estimated + item_bytes))
+    [[ -z "$outcomes" ]] || outcomes+=,
+    outcomes+="{\"index\":$index,\"status\":\"$item_status\",\"reason_code\":\"$item_reason\"}"
+    index=$((index + 1))
   done
 
-  if (( removed == 0 && refused > 0 )); then
-    printf 'No reviewed entries were removed; nothing was changed.\n' >&2
+  status=skipped
+  if (( counts[uncertain] )); then
+    status=uncertain
+  elif (( index > 0 && counts[removed] == index )); then
+    status=removed
+  elif (( counts[removed] || counts[partial] )); then
+    status=partial
+  elif (( counts[failed] )); then
+    status=failed
   fi
-
-  emit_result "$category" "$freed" ""
+  emit_cleanup "$status" none
 }
 
-clean_journal() {
-  local before after freed output
-  before=$(journal_total_bytes) || before=0
-  if ! command -v pkexec >/dev/null 2>&1; then
-    printf 'PolicyKit authentication (pkexec) is unavailable; journal cleanup was not run.\n' >&2
-    return 1
-  fi
-  if [[ ! -x /usr/bin/journalctl ]]; then
-    printf '/usr/bin/journalctl is unavailable; journal cleanup was not run.\n' >&2
-    return 1
-  fi
+emit_policy_cleanup() {
+  printf '{"protocol_version":1,"request_id":"%s","operation":"clean","category":"%s","mode":"policy","status":"%s","reason_code":"%s","visible_before_bytes":%s,"visible_after_bytes":%s,"measured_delta_bytes":null}\n' \
+    "$request_id" "$category" "$1" "$2" "${3:-null}" "${4:-null}"
+}
 
-  # Journal files are normally owned by root. Request PolicyKit authorization
-  # only after the UI's explicit confirmation; never silently escalate or use
-  # sudo. Keep the command and arguments fixed, and pass failures back to the
-  # UI so a denied/cancelled authorization is not reported as a successful
-  # cleanup.
-  if ! output=$(pkexec /usr/bin/journalctl --vacuum-size=50M 2>&1); then
-    if [[ -n "$output" ]]; then
-      printf '%s\n' "$output" >&2
-    else
-      printf 'PolicyKit authorization failed; journal cleanup was not run.\n' >&2
+clean_policy() {
+  local before=null after=null output="" rc=0 status reason
+  local -a command
+  if [[ ! -x /usr/bin/pkexec ]]; then
+    emit_policy_cleanup refused authorization_unavailable
+    return 1
+  fi
+  if [[ "$category" == journal ]]; then
+    if [[ ! -x /usr/bin/journalctl ]]; then
+      emit_policy_cleanup refused tool_unavailable
+      return 1
     fi
-    return 1
-  fi
-  after=$(journal_total_bytes) || after=0
-  if (( before > after )); then
-    freed=$((before - after))
+    before=$(journal_total_bytes) || before=null
+    command=(/usr/bin/journalctl --vacuum-size=50M)
   else
-    freed=0
+    if ! trusted_pacman_helper; then
+      emit_policy_cleanup refused helper_unavailable
+      return 1
+    fi
+    if ! output=$(bounded_output 1024 8 /usr/bin/bash -p "$PACMAN_HELPER" check-version) ||
+       [[ "$output" != supported ]]; then
+      emit_policy_cleanup refused unsupported_paccache
+      return 1
+    fi
+    command=("$PACMAN_HELPER" prune)
   fi
-  emit_result "journal" "$freed" ""
-}
-
-clean_pacman() {
-  printf 'Pacman cleanup is report-only in v1; no files were deleted.\n' >&2
-  emit_result "pacman" 0 ""
+  output=$(bounded_interactive_output "$MAX_EXTERNAL_BYTES" 240 /usr/bin/pkexec "${command[@]}") || rc=$?
+  status=uncertain reason=execution_unconfirmed
+  if (( rc == 126 )); then
+    status=refused reason=authorization_dismissed
+  elif (( rc == 127 )); then
+    status=refused reason=authorization_failed
+  elif [[ "$category" == journal ]]; then
+    if (( rc == 0 && ${#output} <= MAX_EXTERNAL_BYTES )); then
+      status=completed reason=none
+    fi
+    if [[ "$status" != refused ]]; then
+      after=$(journal_total_bytes) || after=null
+    fi
+  elif (( rc == 0 )); then
+    case "$output" in
+      completed) status=completed reason=none ;;
+      no_candidates) status=skipped reason=no_candidates ;;
+    esac
+  elif (( rc == 1 )); then
+    case "$output" in
+      transaction_busy|transaction_lock_unavailable|unsupported_configuration|configuration_changed|inventory_changed|unsupported_paccache|preview_unverifiable|scratch_unavailable)
+        status=refused reason=$output ;;
+    esac
+  fi
+  emit_policy_cleanup "$status" "$reason" "$before" "$after"
+  [[ "$status" == completed || "$status" == skipped ]]
 }
 
 if (( $# < 2 )); then
@@ -600,26 +1272,41 @@ category=$2
 shift 2
 
 case "$mode:$category" in
-  scan:pacman|scan:journal|scan:trash|scan:cache|clean:pacman|clean:journal)
-    if (( $# != 0 )); then
-      usage
+  scan:trash|scan:cache|scan:pacman|scan:journal|clean:trash|clean:cache|clean:pacman|clean:journal)
+    request_id=""
+    if [[ "${2:-}" =~ ^[a-zA-Z0-9_-]{1,48}$ ]]; then
+      request_id=$2
+    fi
+    if [[ "${1:-}" != v1 || -z "$request_id" ]] ||
+       { [[ "$mode" == scan || "$category" == pacman || "$category" == journal ]] && (( $# != 2 )); }; then
+      report_boundary_refusal invalid_protocol
       exit 2
     fi
+    shift 2
     ;;
-  clean:trash|clean:cache) ;;
   *)
     usage
     exit 2
     ;;
 esac
 
+lock_result=0
+acquire_operation_lock || lock_result=$?
+if (( lock_result != 0 )); then
+  lock_reason=lock_unavailable
+  if (( lock_result == 75 )); then
+    lock_reason=operation_busy
+  fi
+  report_boundary_refusal "$lock_reason"
+  exit 1
+fi
+
 case "$mode:$category" in
   scan:pacman) scan_pacman ;;
   scan:journal) scan_journal ;;
-  scan:trash) scan_trash ;;
-  scan:cache) scan_cache ;;
-  clean:pacman) clean_pacman ;;
-  clean:journal) clean_journal ;;
+  scan:trash) scan_reviewed trash "$TRASH_FILES" ;;
+  scan:cache) scan_reviewed cache "$CACHE_ROOT" ;;
+  clean:pacman|clean:journal) clean_policy ;;
   clean:trash) clean_reviewed trash "$TRASH_FILES" "$@" ;;
   clean:cache) clean_reviewed cache "$CACHE_ROOT" "$@" ;;
 esac

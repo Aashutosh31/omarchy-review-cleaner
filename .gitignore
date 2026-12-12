@@ -8,4 +8,22 @@
 
 # Backend test output
 scripts/*.json
+!scripts/cache-knowledge.json
 scripts/*.err
+
+# Local development documentation, security reviews, and handover material
+/docs/
+/plans/
+/architecture/
+/reviews/
+/reports/
+/milestones/
+/handoffs/
+/handover/
+
+# Local verification and preview tooling
+/tests/
+/test/
+/fixtures/
+/scripts/build-desktop-preview.py
+__pycache__/

@@ -1,0 +1,18 @@
+# Changelog
+
+## 2.0.0
+
+- Added a six-category dashboard with scan freshness, an explicit review step,
+  structured results, and offline explanations of eligibility and recovery.
+- Trash cleanup now acts only on selected entries whose reviewed payload and
+  metadata still match. User Cache is limited to verified thumbnail and
+  Fontconfig files; protected and unknown contents remain inspect-only.
+- Added reviewed cleanup for supported Yay archives and rotated logs, and
+  stale Mise Node and Python version lists. Installed tools are kept.
+- Pacman is preview-only by default. The optional Arch helper applies a
+  fixed three-version retention policy with fresh administrator authorization
+  and libalpm transaction locking. The UI explains when the helper is missing
+  or there are no candidates.
+- Journal cleanup uses a fixed 50 MiB archive policy and preserves active
+  journal files. Visible estimates and usage are no longer shown as measured
+  reclaimed space.

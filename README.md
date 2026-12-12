@@ -1,128 +1,256 @@
-# Review Cleaner
+# Review Cleaner 2.0.0
 
 A small broom in the Omarchy bar that opens a review-first disk cleanup card.
-Nothing is deleted until you have seen the exact candidate paths and confirmed
-them in a second modal.
+Trash offers a reviewed snapshot. Pacman and Journal use separate policy
+confirmations: the native tool re-evaluates its own scope when the policy runs.
+User Cache offers selectable groups of verified, regenerable files.
 
 ![Review Cleaner preview](preview.png)
 
 ## Features
 
-- Four tabs: **Pacman Cache**, **Journal**, **Trash**, and **User Cache**.
-- Each tab shows the total size that a cleanup would free, the candidate paths
-  with their sizes, and a large **Review & Clean** button.
-- The button opens a confirmation modal listing the exact paths. Cleanup sends
-  that reviewed snapshot to the backend, including a fingerprint of every
-  descendant of each directory, and deletes only content that still matches.
-- Scans are read-only and run through `Quickshell.Io.Process`; the widget does
+- An overview with **Pacman Cache**, **User Cache**, **Yay Cache**, **Mise Cache**,
+  **Trash**, and **System Journal**. The first scan runs as you open the card;
+  drill into a category to review it on its own.
+- The overview adds only eligible, reviewed-file estimates. Pacman and Journal
+  have policy summaries; protected data and unavailable estimates are excluded.
+- The dashboard shows when the listing was last scanned. Refresh before
+  confirming a scan more than five minutes old.
+- Trash shows estimated logical payload sizes and allows a second review
+  before cleanup. These estimates are not a measurement of reclaimed space.
+- Trash cleanup sends the reviewed snapshot to the backend, including
+  a fingerprint of every descendant of each reviewed directory.
+- Scans leave reviewed data untouched and run through `Quickshell.Io.Process`; the widget does
   not use `bar.run()` for data collection.
 - No network access, telemetry, or persisted game/history data.
+- The inspection and confirmation views explain each cleanup in plain language,
+  with optional technical details for paths, execution, and authorization.
+
+See the [release notes](RELEASE_NOTES.md) and [changelog](CHANGELOG.md)
+for changes since 1.0.3. The offline guides describe the supported cleanup
+scope; a guide never makes a file eligible.
 
 ## What each tab does
 
 ### Pacman Cache
 
-Runs `paccache -d -vv` (dry-run) and lists the package archives that `paccache`
-would prune with its default keep policy. **v1 is report-only:** the
-confirmation modal lists the candidates, but no package files are deleted.
+Uses [`paccache` 1.13.1](https://man.archlinux.org/man/paccache.8.en) to preview
+older package archives and signatures. The preview is bounded and uses NUL
+records; it is not the deletion list authorized by the user.
+
+With the separately installed Pacman helper and its PolicyKit action, explicit
+confirmation runs the fixed removal policy: retain the three newest archive
+versions for each package and architecture in `/var/cache/pacman/pkg`. The
+policy does not uninstall packages. The helper uses `/etc/pacman.conf` to
+verify the standard system root, cache and `/var/lib/pacman` database. Custom
+configuration, unsupported archive names or versions, missing authorization
+components, and unsafe cache contents do not enable cleanup. If the helper
+is unavailable, any verified candidates remain visible as a preview. If
+there are no candidates, the button explains that there are no older
+archives to review. Neither state requests administrator approval.
+
+The helper reserves libalpm's `db.lck` before validating live candidates and
+running paccache. It verifies that the preview leaves three distinct newer
+versions, rechecks the inventory before native removal, and checks afterward
+that retained files are unchanged. Tools that bypass that lock or use another
+database can still race. An existing lock is never removed. See the
+[optional helper and recovery documentation](packaging/README.md).
 
 ### Journal
 
-Runs `journalctl --disk-usage`, then previews the oldest archived journal files
-that would be removed to reach the 50 MB target. Confirming runs:
+Reports `journalctl --disk-usage` as visible active-plus-archived usage, when
+available. Policy confirmation runs:
 
 ```sh
 pkexec /usr/bin/journalctl --vacuum-size=50M
 ```
 
-`journalctl` has no true dry-run for `--vacuum-size`, so the preview is a
-best-effort list of archived files (active journals are excluded). The actual
-vacuum may free a slightly different set of whole journal files. A PolicyKit
-authentication prompt appears only after you confirm cleanup. If authentication
-is unavailable or declined, the UI reports the failure and does not claim
-cleanup succeeded. Active journals remain in use. The plugin never invokes
-`sudo`.
+No exact path list or reclaimed-space estimate is presented. The threshold
+applies to archived files only; active journal files remain.
+Visible before/after journal usage, when available, is rounded and may have a
+different scope from the privileged command. It is not a measurement of
+reclaimed filesystem space. Zero usage and unavailable usage are distinct.
 
 ### Trash
 
 Lists the top-level entries in `~/.local/share/Trash/files` with their recursive
-sizes. Confirming removes only the exact entries that were listed and whose
-full tree still matches the reviewed snapshot (paths, types, sizes, inodes,
-mtime, and ctime), plus their matching
-`~/.local/share/Trash/info/*.trashinfo` records. Anything added to the Trash or
-changed inside an entry after the list was built is left alone. It does not
-touch anything outside the Trash directory.
+sizes. Nothing is selected by default. Confirming removes only the explicitly
+selected entries whose
+full tree, root identities, and matching `~/.local/share/Trash/info/*.trashinfo`
+state still match the review. An unchanged sidecar is removed only after
+confirmed full removal of its payload. Partial or uncertain removal preserves
+the sidecar. Cleanup never uses the sidecar's `Path=` value as a target.
 
 ### User Cache
 
-Lists the top-level entries under `~/.cache` with their recursive sizes and
-reports the total. Two directories are always excluded:
+Lists cache groups under `~/.cache`. Select the eligible groups you want,
+or open **Yay Cache** or **Mise Cache** from the overview to review those groups
+separately. Each selection removes only the files verified in
+that group's snapshot. The directory and unrecognized contents stay in place.
+Nothing is selected by default, and refreshing or changing category clears the
+selection. Expand **About this cleanup** for the full explanation and technical
+details. Open **Protected and inspect-only data** to see what was not eligible.
 
-- `~/.cache/omarchy`
-- `~/.cache/quickshell`
+| Cache | Eligible files and effects |
+|---|---|
+| [Freedesktop thumbnails](https://specifications.freedesktop.org/thumbnail-spec/latest/thumbsave.html) | Direct files in `thumbnails/{normal,large,x-large,xx-large}`. The verifier checks that the PNG fits its size class and supported encoding (8-bit, non-interlaced RGB, RGBA or grayscale with alpha), that its `Thumb::URI` hashes to the name, and that `Thumb::MTime` is present. Only local `file:///` thumbnails with supported PNG text metadata are eligible. Failure markers, shared thumbnails, nested files, and unsupported encodings are kept. Previews may load more slowly while applications regenerate them; regeneration requires accessible originals. |
+| [Fontconfig disk cache](https://fontconfig.pages.freedesktop.org/fontconfig/fontconfig-user.html) | Direct `fontconfig/<hash>-le64.cache-12` files matching the v12 [on-disk header and directory hash](https://gitlab.freedesktop.org/fontconfig/fontconfig/-/blob/main/src/fccache.c). Older formats, compatibility symlinks, `CACHEDIR.TAG`, configuration and font files are kept. Fontconfig rebuilds the indexes as needed; the next font lookup may take longer. |
+| Yay local package archives | Direct unsigned makepkg packages in a verified AUR checkout under `~/.cache/yay`. Keeps at least three strictly newer verified versions per package and architecture, ordered by `vercmp`. Removing old archives removes some local downgrade or reuse options. Yay can rebuild packages if their sources are still available. |
+| Yay rotated build logs | Select a Yay checkout to remove eligible older package archives and supported, Git-ignored `prepare`, `build`, `check`, or `package` log rotations tied to a verified build. Current and tracked logs are kept. A new build generates new logs; the old diagnostics aren't recreated. |
+| Mise version-list cache | Only verified remote-version metadata directly under `~/.cache/mise/{node,python}` is eligible. Mise's native **30-day since last access** policy runs on an isolated inventory with matching access times. If it still selects the same files at confirmation, Review Cleaner removes only those exact files. Mise refetches the lists as needed; an offline lookup may have to wait for connectivity. |
 
-Nested cache files are summarized inside each top-level entry rather than
-enumerated one by one. Confirming removes only the exact top-level entries
-whose full tree still matches the reviewed snapshot (paths, types, sizes,
-inodes, mtime, and ctime); the two excluded directories, `~/.cache` itself, and
-anything added or changed after the list was built are never removed.
+`~/.cache/omarchy` and `~/.cache/quickshell` remain protected. Unknown caches
+are inspect-only, including Chromium's [profile-dependent cache paths](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md)
+and Mesa's [different shader-cache backends](https://docs.mesa3d.org/envvars.html#envvar-MESA_SHADER_CACHE_DIR);
+neither has a deletion rule. Custom absolute `XDG_CACHE_HOME` locations
+and overlapping XDG settings, state, or data locations do not enable cleanup.
+
+### Developer cache scope
+
+- **Yay:** Native integration was verified with Yay `13.1.0` and makepkg
+  `7.1.0`; other versions have not been validated. Review Cleaner checks the
+  default build directory, AUR origin, Git
+  index, and package archive inventory, including `.PKGINFO`, `.BUILDINFO`,
+  and `.MTREE`. These are structural and metadata checks; unsigned archives
+  are not cryptographically authenticated. Cleanup uses individual unlinks
+  and does not run `yay -Sc`, `git clean`, a `PKGBUILD`, or uninstall a package. It keeps
+  signed archives and signatures, checked-in files (including local edits),
+  source/build trees, settings, and unrecognized data. Lua configuration,
+  alternative build roots, linked checkouts, and split indexes are unsupported.
+  Eligibility is limited to direct `.pkg.tar.{zst,xz,gz}` archives and rotated
+  `x86_64` logs.
+- **Yay rechecks:** Before each package unlink, the backend checks the reviewed
+  identities of the verified archives it plans to retain for that package and
+  architecture. For a rotated log, it rechecks the checkout's top-level
+  `.gitignore` and asks Git whether the log is still ignored and untracked. The
+  build archive must match the review or already have been removed by this
+  cleanup. Changed evidence stops the checkout; an earlier completed unlink
+  yields a partial result. The operation lock does not coordinate with a
+  running build, and the final pathname checks and unlink are not atomic.
+- **Mise:** The supported native command is `mise cache prune <tool>` with
+  Mise 2026.12.6 on Linux x64. The Review Cleaner policy uses a fixed 30 days
+  and does not load project or user settings. A different cache root or
+  conflicting age override in the environment makes it unavailable. On
+  `noatime` mounts these version lists are inspect-only. Mise
+  receives temporary empty files with the original access times; it never
+  receives the real cache or any install tree. State, environment caches,
+  task artifacts, downloads, and other tool caches are kept.
+- **Unused Mise tool versions are inspect-only.** Mise's own
+  `mise ls --prunable` and `mise prune --tools --dry-run` are inspection
+  commands. They can miss dependencies in projects Mise has never loaded,
+  and tools used only in ad hoc runs may look unused. There is no uninstall
+  action in Review Cleaner.
+
+Sizes are logical bytes. Eligible rows show the bytes of removable files and
+the size of other contents kept when available. Yay and Mise review direct
+files only and omit a kept size for the rest of the tree. Inspect-only estimates count regular files
+and symlinks (the link itself) once per inode within each row; they exclude
+directory metadata and special nodes. Unverifiable or over-limit estimates
+show as unavailable. The selected total is not measured reclaimed space.
 
 ## Requirements
 
 - Omarchy 4.5+ with the shell plugin system.
-- Bash and GNU coreutils/findutils (`du`, `find`, `stat`, `sort`, `sha256sum`,
-  `xargs`, `mktemp`).
-- `paccache` from `pacman-contrib` for the Pacman tab.
+- Bash, GNU coreutils/findutils (`find`, `stat`, `sort`, `sha256sum`, `xargs`,
+  `mktemp`, `unlink`, `timeout`), `iconv`, and `flock` from util-linux.
+- `/usr/bin/python3` (Python 3.9+, standard library) verifies formats for
+  User Cache cleanup; inspection is available without it.
+- `/usr/bin/git`, `bsdtar`, and `vercmp` verify Yay's build output without
+  running Yay. Mise stale-list cleanup requires `/usr/bin/mise` 2026.12.6
+  on Linux x64.
+- A private systemd runtime directory at `/run/user/$UID` and readable Linux
+  `/proc/self/mountinfo`. The backend verifies and locks a private directory
+  there to serialize its own Scan and Clean operations.
+- `paccache` 1.13.1 from `pacman-contrib`, `pacman-conf`, and `vercmp` for the
+  supported Pacman policy.
 - `journalctl` from systemd for the Journal tab.
-- `pkexec` and a working PolicyKit authentication agent for confirmed Journal
-  cleanup.
+- `pkexec` and a working PolicyKit authentication agent for confirmed Pacman
+  and Journal cleanup.
 - A Nerd Font is recommended for the broom glyph.
 
 No packages are downloaded at runtime.
 
 ## Install
 
-Install the published plugin with:
+Install the plugin as your normal desktop user:
 
 ```bash
 omarchy plugin add https://github.com/Aashutosh31/omarchy-review-cleaner.git --enable
 ```
 
-Choose a bar location when prompted. To remove it:
+Choose a bar location when prompted and open Review Cleaner from the broom
+icon. After an update, if the popup still shows an old interface, close it and
+run `omarchy restart shell` while cleanup is idle. To remove the widget:
 
 ```bash
 omarchy plugin remove aashutosh31.reviewcleaner
 ```
 
+### Optional Pacman helper
+
+Installing the widget requires no administrator access. For Pacman **cleanup**
+(rather than preview), follow the [separate Arch package instructions](packaging/README.md)
+using the matching release. The plugin requests fresh administrator approval
+for each Pacman cleanup. Journal uses the system's existing `journalctl`
+and PolicyKit; it does not need this helper. Removing the widget does not
+remove the separately installed package.
+
 ## Safety model
 
-- The backend script validates every path against the category root before
-  deleting anything. Paths are passed as arguments, never interpolated into a
-  shell string.
-- Trash and cache cleanup receive the reviewed snapshot (path, size, inode, and
-  a SHA-256 fingerprint of every descendant's path, type, size, inode, mtime,
-  and ctime) from the widget. The backend recomputes the fingerprint and
-  refuses the entry if anything changed, including replaced children, in-place
-  writes, restored mtimes, or additions that keep the aggregate size the same.
+- The backend refuses root or a changed effective UID. It validates an entire
+  filesystem request's shape and scope before processing any candidate. Paths
+  are passed as arguments, never interpolated into a shell string.
+- Trash and User Cache cleanup receive the reviewed snapshot (path, size, inode, and
+  a SHA-256 fingerprint) from the widget. The fingerprint covers each entry's
+  path, type, device, inode, size, mtime, ctime, and link count. It also binds the identities
+  of the category roots and their ancestors and, for Trash, the matching
+  sidecar's metadata or verified absence. The backend recomputes it before
+  removal.
+- User Cache independently classifies each group in Scan and Clean, binds the
+  approved file list to the same tree fingerprint, and unlinks only those
+  files. It never follows embedded URIs or directory names. Groups with
+  unverified trees, hard links or special entries are ineligible. Validation
+  for thumbnails, Fontconfig, and Mise metadata uses 4 MiB file and
+  64 MiB group limits. Yay bounds archive checks, extracted metadata output,
+  and elapsed verification time. Very large or actively changing caches may
+  be skipped.
 - Reviewed directories are not removed with `rm -rf`. The backend enumerates
   and verifies the tree, then deletes exactly that record list, children before
-  parents. Content that appears after the record list is captured is not in the
-  deletion list, and its parent directory cannot be removed, so it survives.
-- Every entry is re-checked against the device, inode, type, size, mtime, and
-  ctime recorded in that same enumeration immediately before it is removed. A
-  file or symlink replaced at a reviewed path is preserved, not deleted.
+  parents. New names that are absent from the manifest are not removal
+  targets; `rmdir` cannot remove a directory containing an unreviewed child.
+- Before each mutation the backend rechecks root identities, relevant parent
+  directories, the entry, and mount topology. Files and links use full
+  recorded metadata. Directories use device, inode and type because removing
+  a child legitimately changes other directory metadata.
 - Trash cleanup is limited to direct children of the Trash `files` directory.
-- Cache cleanup is limited to direct children of `~/.cache`, with
-  `omarchy` and `quickshell` skipped by name.
-- Tree verification and deletion do not cross filesystem boundaries.
-- Verification is metadata-based and runs immediately before deletion; file
-  contents are not hashed. A process that rewrites the same reviewed path in
-  the instant between verification and removal cannot be detected from Bash,
-  but no path outside the reviewed list is ever deleted.
-- Pacman cleanup never deletes in v1.
+  Special nodes, multiply linked files, and unverifiable trees are blocked.
+  Reviewed symbolic links are unlinked as links; their targets are not used.
+- A verified missing category directory is reported as empty. An unsafe or
+  unverifiable root is reported as unavailable. Missing Trash metadata storage
+  while the payload root exists is unavailable.
+- Scan and Clean refuse symlinked directory components, mountpoints in the
+  category trees (including same-device binds), and unexpected device
+  boundaries. An ordinary separately mounted home filesystem is supported.
+  System mounts above `HOME` are part of the trusted layout; Linux mountinfo
+  cannot always distinguish a bind of a whole filesystem root from an
+  ordinary filesystem mount. A mount table change during an operation stops
+  further deletion. Unsupported or unavailable roots fail closed.
+- These are pathname and metadata checks. File contents are not hashed.
+  Bash cannot atomically validate and unlink a target: a concurrent process
+  that swaps a name, parent, root, or mount after the last check can still
+  defeat pathname checks. The fingerprint is stale-review detection, not a
+  security boundary against other processes running as the same user.
+  The payload name could also reappear, or the sidecar be replaced, after the
+  final absence or sidecar check. The operation lock coordinates Review
+  Cleaner instances, not file managers or other writers.
+- Pacman cleanup is a fixed native policy on the standard package cache
+  through the separately installed root-owned helper. Its preview is advisory.
 - Journal cleanup uses a fixed `pkexec /usr/bin/journalctl --vacuum-size=50M`
   command only after explicit confirmation; PolicyKit handles authentication.
   It does not use `sudo` or remove arbitrary journal files.
+- Closing the popup is blocked while cleanup is running. Once the native
+  command has started, closing or exiting the shell does not reliably stop
+  it. An interruption may leave a partial result; rescan before retrying.
 - The widget does not call `bar.run()` for scans or cleanup.
 - All dynamic text is rendered as `Text.PlainText`.
 
@@ -132,26 +260,35 @@ omarchy plugin remove aashutosh31.reviewcleaner
 omarchy plugin validate .
 qmllint -I "$OMARCHY_PATH/shell" ./*.qml
 bash -n scripts/cleaner-backend.sh
+bash -n scripts/review-cleaner-pacman
 ```
 
 The backend can be tested without deleting anything:
 
 ```bash
-bash scripts/cleaner-backend.sh scan pacman
-bash scripts/cleaner-backend.sh scan journal
-bash scripts/cleaner-backend.sh scan trash
-bash scripts/cleaner-backend.sh scan cache
+bash scripts/cleaner-backend.sh scan pacman v1 example-scan
+bash scripts/cleaner-backend.sh scan journal v1 example-scan
+bash scripts/cleaner-backend.sh scan trash v1 example-scan
+bash scripts/cleaner-backend.sh scan cache v1 example-scan
 ```
 
-Cleanup for Trash and User Cache accepts only a reviewed snapshot:
+The versioned filesystem protocol accepts only a reviewed snapshot:
 
 ```text
-cleaner-backend.sh clean <trash|cache> <path> <size> <inode> <tree> [...]
+cleaner-backend.sh clean <trash|cache> v1 <request-id> <path> <size> <inode> <tree> [...]
 ```
 
-The backend refuses entries that are not direct children of the category root,
-are excluded by name, no longer exist, or no longer match the reviewed inode or
-full-tree SHA-256 fingerprint. Journal and Pacman cleanup take no path list.
+The backend validates the complete request before processing it, and echoes
+the version, request ID, category and operation. Cleanup reports each item by
+its submitted index, with `removed`, `skipped`, `partial`, `failed` or
+`uncertain` status and a reason code. A refused request may have no item
+outcomes. A missing or malformed result does not establish what was removed.
+Limits include 128 top-level entries, 64 KiB of cleanup arguments, 1 KiB per
+display path, and 2,048 records or 1 MiB of path data per reviewed tree. Names
+that cannot be transported safely are refused, and external command output
+is bounded. Journal and Pacman take only `v1` and a request ID, with no path
+list or command arguments. Their outcome describes whether the policy ran,
+not a set of removed files.
 
 ## License
 

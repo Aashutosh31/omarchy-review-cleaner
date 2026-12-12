@@ -3,342 +3,419 @@ import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "Dashboard.js" as Dashboard
+import "Knowledge.js" as Knowledge
 
-// Review Cleaner — a review-first disk cleanup widget.
-//
-// Scans are read-only and run through the bundled backend with Process, never
-// through the bar's shell helper. Deleting only happens after the user opens
-// the confirmation list and confirms it.
 BarWidget {
   id: root
   moduleName: "aashutosh31.reviewcleaner"
-
-  // ---- theme ----
-  readonly property color surface: Commons.Color.popups.background
-  readonly property color foreground: Commons.Color.popups.text
-  readonly property color accent: Commons.Color.accent
-  readonly property color dim: Qt.darker(foreground, 1.6)
-  readonly property color danger: Commons.Color.urgent
-  readonly property string family: root.bar ? root.bar.fontFamily : Style.font.family
-
-  // ---- backend ----
-  readonly property string backendPath: decodeURIComponent(
-    Qt.resolvedUrl("scripts/cleaner-backend.sh").toString().replace("file://", ""))
-  readonly property var tabs: [
-    { key: "pacman", label: "Pacman Cache" },
-    { key: "journal", label: "Journal" },
-    { key: "trash", label: "Trash" },
-    { key: "cache", label: "User Cache" }
-  ]
-
-  // Keep the cleanup command comfortably below the kernel's argument limit.
-  // The backend enforces the same entry cap.
-  readonly property int maxReviewedItems: 4096
-  readonly property int maxCleanupCommandBytes: 1000000
-
-  // ---- state ----
-  property int activeTab: 0
-  readonly property string categoryKey: tabs[activeTab] ? tabs[activeTab].key : "pacman"
-  readonly property string categoryLabel: tabs[activeTab] ? tabs[activeTab].label : "Pacman Cache"
-
-  property bool popupOpen: false
-  readonly property bool opened: popupOpen
-
-  property var dataCache: ({ pacman: null, journal: null, trash: null, cache: null })
-  property var currentItems: []
-  property real currentSize: 0
-  property bool scanning: false
-  property string scanError: ""
-  property string scanCategory: ""
-  property string pendingScan: ""
-
-  property bool confirmOpen: false
-  property bool cleaning: false
-  property string cleanMessage: ""
-  property string cleanError: ""
-
-  // Snapshot of what the user is actually reviewing. The confirmation modal
-  // renders this list and cleanup sends exactly this list, so anything added
-  // after the modal opened is never touched.
-  property var reviewItems: []
-  property real reviewSize: 0
-  property string reviewCategory: ""
-
-  readonly property bool canReview: !scanning && scanError === "" && currentItems.length > 0
-
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  // The bar host routes summon/hide requests through these methods.
-  function open() {
-    popupOpen = true
+  readonly property string backendPath: decodeURIComponent(
+    Qt.resolvedUrl("scripts/cleaner-backend.sh").toString().replace("file://", ""))
+  readonly property int maxReviewedItems: 128
+  readonly property int maxCleanupCommandBytes: 65536
+  readonly property real maximumScanAge: 5 * 60 * 1000
+  readonly property bool developmentPreview: false
+
+  property bool popupOpen: false
+  readonly property bool opened: popupOpen
+  property string destinationKey: ""
+  readonly property var destination: Dashboard.destination(destinationKey)
+  readonly property string categoryKey: destination ? destination.category : ""
+  readonly property bool policyTab: categoryKey === "pacman" || categoryKey === "journal"
+  property var scans: ({})
+  property var scanErrors: ({})
+  property bool overviewScan: false
+  property string scanCategory: ""
+  readonly property bool scanning: scanCategory !== ""
+  property int viewGeneration: 0
+  property int scanGeneration: 0
+  property real now: Date.now()
+  property int requestSerial: 0
+  property string scanRequestId: ""
+  property string cleanRequestId: ""
+  readonly property var currentScan: scans[categoryKey] || null
+  readonly property var currentItems: destination ? Dashboard.itemsFor(destinationKey, currentScan) : []
+  readonly property string scanError: scanErrors[categoryKey] || ""
+  readonly property string policyReason: currentScan ? currentScan.reason_code : ""
+  readonly property var visibleUsage: currentScan ? currentScan.visible_usage_bytes : null
+  property var selectedPaths: []
+  readonly property var selectedItems: currentItems.filter(function(item) {
+    return item.eligibility === "eligible" && root.selectedPaths.indexOf(item.path) !== -1
+  })
+  readonly property real selectedSize: Dashboard.eligibleBytes(selectedItems)
+  readonly property bool scanStale: !!currentScan && now - currentScan.scannedAt >= maximumScanAge
+  readonly property bool reviewExpired: !!review && now - review.scannedAt >= maximumScanAge
+  readonly property bool canReview: !!destination && !scanning && !scanProcess.running
+    && !cleaning && !cleanProcess.running && !scanError && !scanStale
+    && (policyTab ? !!currentScan && (developmentPreview || currentScan.policy_ready) : selectedItems.length > 0)
+  readonly property var scanCacheKnowledge: scans.cache ? scans.cache.metadata : {}
+  readonly property var sharedCacheKnowledge: {
+    var local = {}
+    try {
+      var text = cacheKnowledge.text()
+      if (text.length <= 8192) local = Dashboard.validMetadata(JSON.parse(text))
+    } catch (error) {
+      // A missing or malformed guide does not affect eligibility.
+    }
+    return Object.assign({}, local, scanCacheKnowledge)
   }
 
+  property var review: null
+  readonly property bool confirmOpen: review !== null
+  readonly property var reviewItems: review ? review.items : []
+  readonly property real reviewSize: review ? review.size : 0
+  property bool cleaning: false
+  property string confirmError: ""
+  property var cleanupResult: null
+  property bool showProtected: false
+  readonly property var overviewSegments: Dashboard.estimateKeys.map(function(key, index) {
+    var size = Dashboard.estimate(key, root.scans)
+    return { label: Dashboard.destination(key).label, size: size,
+      color: [Commons.Color.accent, Commons.Color.warning,
+        Qt.tint(Commons.Color.accent, Util.alpha(Commons.Color.popups.text, 0.45)), Commons.Color.popups.text][index] }
+  }).filter(function(segment) { return segment.size !== null })
+  readonly property real overviewBytes: overviewSegments.reduce(function(sum, segment) {
+    return sum + segment.size
+  }, 0)
+  readonly property string freshness: {
+    if (scanning) return ""
+    if (destination) return currentScan ? scanAgeText(currentScan.scannedAt) : ""
+    var times = Dashboard.scanOrder.filter(function(key) { return !!root.scans[key] })
+      .map(function(key) { return root.scans[key].scannedAt })
+    return times.length ? "Oldest result · " + scanAgeText(Math.min.apply(null, times)) : ""
+  }
+
+  function scanAgeText(scannedAt) {
+    var minutes = Math.floor(Math.max(0, now - scannedAt) / 60000)
+    return minutes === 0 ? "Scanned just now" : "Scanned " + minutes + " min ago"
+      + (minutes >= 5 ? " · refresh before cleanup" : "")
+  }
+
+  function open() { popupOpen = true }
   function close() {
     if (cleaning) return
-    confirmOpen = false
+    review = null
     popupOpen = false
+    overviewScan = false
+  }
+  function toggle() { if (popupOpen) close(); else open() }
+
+  function openDestination(key) {
+    if (cleaning || confirmOpen || !Dashboard.destination(key)) return
+    destinationKey = key
+    overviewScan = false
+    selectedPaths = []
+    cleanupResult = null
+    showProtected = false
+    inspectGuide.expanded = false
+    inspectGuide.topicKey = inspectGuide.keys[0]
+    inspection.contentY = 0
+    maybeScan()
+    Qt.callLater(navBack.forceActiveFocus)
   }
 
-  function toggle() {
-    if (popupOpen) close()
-    else open()
+  function showOverview() {
+    if (cleaning || confirmOpen) return
+    destinationKey = ""
+    cleanupResult = null
+    selectedPaths = []
+    overviewScan = true
+    maybeScan()
+    Qt.callLater(dashboard.forceActiveFocus)
   }
 
-  function emptyCache() {
-    return { pacman: null, journal: null, trash: null, cache: null }
-  }
-
-  function cacheSet(category, value) {
-    var next = emptyCache()
-    for (var i = 0; i < tabs.length; i++) {
-      var key = tabs[i].key
-      next[key] = dataCache[key]
+  function goBack() {
+    if (cleaning) return
+    if (confirmOpen) cancelConfirmation()
+    else if (cleanupResult) {
+      cleanupResult = null
+      Qt.callLater(navBack.forceActiveFocus)
     }
-    next[category] = value
-    dataCache = next
+    else if (destination) showOverview()
+    else close()
   }
 
-  function showCategory(category) {
-    category = category || categoryKey
-    var cached = dataCache[category]
-    if (cached) {
-      currentItems = cached.items
-      currentSize = Number(cached.size_bytes) || 0
-      scanError = ""
-      scanning = false
+  function toggleSelection(path) {
+    if (policyTab || !destination || scanning || scanStale || cleaning || confirmOpen || cleanupResult
+        || !currentItems.some(function(item) { return item.path === path && item.eligibility === "eligible" }))
       return
-    }
-    currentItems = []
-    currentSize = 0
-    scanError = ""
-    startScan(category)
+    selectedPaths = selectedPaths.indexOf(path) === -1 ? selectedPaths.concat(path)
+      : selectedPaths.filter(function(selected) { return selected !== path })
   }
 
-  // Switch tabs and scan explicitly. Reading categoryKey from inside the
-  // change handler proved unreliable across QML engine versions, so the tab
-  // button names its category instead of relying on the binding.
-  function selectTab(index) {
-    activeTab = index
-    confirmOpen = false
-    cleanMessage = ""
-    cleanError = ""
-    reviewItems = []
-    reviewSize = 0
-    reviewCategory = ""
-    showCategory(tabs[index].key)
+  function maybeScan() {
+    if (!popupOpen || scanning || scanProcess.running || cleaning || cleanProcess.running) return
+    var category = categoryKey
+    if (!category && overviewScan) {
+      category = Dashboard.scanOrder.find(function(key) { return !root.scans[key] && !root.scanErrors[key] })
+    }
+    if (category && !scans[category] && !scanErrors[category]) startScan(category)
   }
 
   function startScan(category) {
-    if (scanProcess.running) {
-      if (scanCategory !== category) pendingScan = category
-      return
-    }
+    if (scanning || scanProcess.running) return
     scanCategory = category
-    scanning = true
-    scanError = ""
-    // Assign the command directly rather than through a binding: a binding
-    // can still hold the previous category when `running` flips, which made
-    // the journal tab read the pacman result.
-    scanProcess.command = ["bash", backendPath, "scan", category]
+    scanGeneration = viewGeneration
+    scanRequestId = "scan-" + (++requestSerial)
+    scanProcess.command = ["/usr/bin/timeout", "-k", "2", "75", "/usr/bin/bash", "-p",
+      backendPath, "scan", category, "v1", scanRequestId]
+    scanLaunchTimeout.start()
     scanProcess.running = true
   }
 
-  function rescan() {
-    if (scanProcess.running || cleaning) return
-    var category = categoryKey
-    cacheSet(category, null)
-    currentItems = []
-    currentSize = 0
-    scanError = ""
-    startScan(category)
+  function refresh() {
+    if (scanning || cleaning || confirmOpen) return
+    if (!destination) {
+      scans = {}
+      scanErrors = {}
+      overviewScan = true
+    } else {
+      invalidate(categoryKey)
+    }
+    selectedPaths = []
+    maybeScan()
   }
 
-  function handleScan(category, exitCode, raw, stderrText) {
-    scanning = false
+  function invalidate(category) {
+    var next = Object.assign({}, scans)
+    var errors = Object.assign({}, scanErrors)
+    delete next[category]
+    delete errors[category]
+    scans = next
+    scanErrors = errors
+  }
 
-    if (exitCode !== 0) {
-      scanError = stderrText !== "" ? stderrText : "Could not read " + category + "."
-      if (categoryKey === category) {
-        currentItems = []
-        currentSize = 0
-      }
-    } else {
+  function readScan(category, raw) {
+    var parsed = JSON.parse(raw)
+    var policy = category === "pacman" || category === "journal"
+    if (!parsed || parsed.category !== category || !Array.isArray(parsed.items)
+        || parsed.items.length > maxReviewedItems || parsed.protocol_version !== 1
+        || parsed.request_id !== scanRequestId || parsed.operation !== "scan" || parsed.completeness !== "complete"
+        || (policy && (parsed.mode !== "policy" || typeof parsed.policy_ready !== "boolean"
+          || !Number.isSafeInteger(parsed.candidate_count) || parsed.candidate_count < parsed.items.length
+          || !(parsed.visible_usage_bytes === null || (Number.isSafeInteger(parsed.visible_usage_bytes)
+            && parsed.visible_usage_bytes >= 0)))))
+      throw new Error("Invalid scan")
+    var items = []
+    var seen = Object.create(null)
+    for (var i = 0; i < parsed.items.length; i++) {
+      var item = parsed.items[i]
+      if (!item || typeof item.path !== "string" || item.path.length > 4096) continue
+      if (seen[item.path]) throw new Error("Duplicate review entry")
+      seen[item.path] = true
+      if (!policy && item.eligibility === "eligible"
+          && (!item.path.startsWith("/") || !Number.isSafeInteger(item.size) || item.size < 0
+            || typeof item.ino !== "string" || !/^[1-9][0-9]{0,19}$/.test(item.ino)
+            || typeof item.tree !== "string" || !/^[0-9a-f]{64}$/.test(item.tree)
+            || (category === "cache" && Knowledge.cacheTopicKeys(item.cache_type)[0] === "unknown")))
+        throw new Error("Invalid reviewed entry")
+      items.push(Object.freeze({
+        path: item.path, size: Number.isSafeInteger(item.size) && item.size >= 0 ? item.size : null,
+        ino: item.ino, tree: item.tree, eligibility: item.eligibility, reason: item.reason_code,
+        cacheType: item.cache_type || ""
+      }))
+    }
+    return {
+      items: items.sort(function(a, b) { return (b.size || 0) - (a.size || 0) }),
+      policy_ready: parsed.policy_ready === true, reason_code: parsed.reason_code || "",
+      visible_usage_bytes: policy ? parsed.visible_usage_bytes : null,
+      candidate_count: policy ? parsed.candidate_count : 0,
+      metadata: category === "cache" ? Dashboard.validMetadata(parsed.cache_registry) : {},
+      scannedAt: Date.now()
+    }
+  }
+
+  function handleScan(exitCode, raw) {
+    if (!scanCategory) return
+    var category = scanCategory
+    if (!popupOpen || scanGeneration !== viewGeneration) {
+      scanCategory = ""
+      if (popupOpen) Qt.callLater(maybeScan)
+      return
+    }
+    now = Date.now()
+    if (exitCode === 0) {
       try {
-        var parsed = JSON.parse(raw)
-        var items = []
-        if (parsed && Array.isArray(parsed.items)) {
-          for (var i = 0; i < parsed.items.length; i++) {
-            var item = parsed.items[i]
-            if (!item || typeof item.path !== "string") continue
-            var path = item.path
-            if (path.length > 4096) continue
-            items.push({
-              path: path,
-              size: Math.max(0, Number(item.size) || 0),
-              ino: typeof item.ino === "string" ? item.ino : String(item.ino || "0"),
-              tree: typeof item.tree === "string" ? item.tree : ""
-            })
-          }
-        }
-        items.sort(function(a, b) { return b.size - a.size })
-        var result = {
-          size_bytes: Math.max(0, Number(parsed && parsed.size_bytes) || 0),
-          items: items
-        }
-        cacheSet(category, result)
-        if (categoryKey === category) {
-          currentItems = items
-          currentSize = result.size_bytes
-          scanError = ""
-        }
+        var next = Object.assign({}, scans)
+        next[category] = readScan(category, raw)
+        scans = next
       } catch (error) {
-        scanError = "Could not parse cleanup data."
-        if (categoryKey === category) {
-          currentItems = []
-          currentSize = 0
-        }
+        setScanError(category, "Could not verify the scan response.")
       }
-    }
-
-    if (pendingScan !== "" && pendingScan !== category) {
-      var next = pendingScan
-      pendingScan = ""
-      startScan(next)
     } else {
-      pendingScan = ""
+      var message = exitCode === 124 || exitCode === 137 ? "The scan timed out. Use Refresh to retry."
+        : "The scan could not be completed."
+      try {
+        var refusal = JSON.parse(raw)
+        if (refusal.protocol_version === 1 && refusal.request_id === scanRequestId
+            && refusal.category === category && refusal.operation === "scan"
+            && refusal.completeness === "unavailable")
+          message = Knowledge.reason(refusal.reason_code)
+      } catch (error) {
+        // A missing response does not establish a result.
+      }
+      setScanError(category, message)
     }
+    scanCategory = ""
+    if (popupOpen) Qt.callLater(maybeScan)
   }
 
-  function labelFor(category) {
-    for (var i = 0; i < tabs.length; i++) {
-      if (tabs[i].key === category) return tabs[i].label
-    }
-    return category
+  function setScanError(category, message) {
+    var errors = Object.assign({}, scanErrors)
+    errors[category] = message
+    scanErrors = errors
+  }
+
+  function summaryFor(key) {
+    var category = Dashboard.destination(key).category
+    if (!scans[category]) return scanErrors[category] ? "Unavailable" : "Not scanned"
+    if (key === "journal") return "Policy"
+    if (key === "pacman") return scans[category].candidate_count
+      ? scans[category].candidate_count + " preview" : "Policy"
+    return Dashboard.bytes(Dashboard.estimate(key, scans))
   }
 
   function openConfirmation() {
-    if (!canReview || cleaning) return
-    cleanError = ""
-    cleanMessage = ""
-    reviewItems = currentItems.slice()
-    reviewSize = currentSize
-    reviewCategory = categoryKey
-    confirmOpen = true
+    now = Date.now()
+    if (!canReview || confirmOpen || cleanupResult) return
+    confirmError = ""
+    review = Object.freeze({
+      category: categoryKey, destination: destinationKey, size: policyTab ? 0 : selectedSize,
+      scannedAt: currentScan.scannedAt,
+      items: Object.freeze(policyTab ? [] : selectedItems.slice())
+    })
+    Qt.callLater(reviewScreen.forceActiveFocus)
   }
 
   function cancelConfirmation() {
-    if (!cleaning) confirmOpen = false
+    if (cleaning) return
+    review = null
+    Qt.callLater(reviewButton.forceActiveFocus)
   }
 
   function confirmCleanup() {
-    if (cleaning) return
-    if (reviewCategory === "pacman") {
-      confirmOpen = false
-      cleanMessage = "Pacman cleanup is report-only in v1. No files were deleted."
-      return
-    }
-
-    // Trash and cache cleanup receive the reviewed snapshot as
-    // path/size/inode/tree quadruplets. The backend verifies the full tree
-    // fingerprint and deletes only the reviewed manifest, so a path added
-    // after this list was built is never deleted.
-    var args = ["bash", backendPath, "clean", reviewCategory]
-    if (reviewCategory === "trash" || reviewCategory === "cache") {
-      if (reviewItems.length > maxReviewedItems) {
-        cleanError = "This review has too many entries to clean in one step (limit "
-          + maxReviewedItems + "). Nothing was changed."
-        return
+    if (developmentPreview) return
+    now = Date.now()
+    if (cleaning || cleanProcess.running || !review || review.destination !== destinationKey || reviewExpired) return
+    cleanRequestId = "clean-" + (++requestSerial)
+    var args = ["bash", backendPath, "clean", review.category, "v1", cleanRequestId]
+    if (review.category === "trash" || review.category === "cache") {
+      if (review.items.length < 1 || review.items.length > maxReviewedItems) return
+      for (var i = 0; i < review.items.length; i++) {
+        var item = review.items[i]
+        args.push(item.path, String(item.size), item.ino, item.tree)
       }
-      var commandBytes = 0
-      for (var i = 0; i < reviewItems.length; i++) {
-        var item = reviewItems[i]
-        var pathArg = String(item.path)
-        var sizeArg = String(Math.max(0, Math.round(Number(item.size) || 0)))
-        var inoArg = String(item.ino || "0")
-        var treeArg = String(item.tree || "")
-        args.push(pathArg)
-        args.push(sizeArg)
-        args.push(inoArg)
-        args.push(treeArg)
-        commandBytes += pathArg.length + sizeArg.length + inoArg.length + treeArg.length + 4
-      }
+      var commandBytes = args.reduce(function(total, arg) {
+        return total + encodeURIComponent(arg).replace(/%[0-9A-F]{2}/g, "x").length + 1
+      }, 0)
       if (commandBytes > maxCleanupCommandBytes) {
-        cleanError = "This review is too large to clean in one step. Nothing was changed."
+        confirmError = "This review is too large to clean in one step. Nothing was changed."
         return
       }
     }
-
     cleaning = true
-    cleanError = ""
-    cleanMessage = ""
+    confirmError = ""
     cleanProcess.command = args
+    cleanLaunchTimeout.start()
     cleanProcess.running = true
   }
 
-  function handleClean(exitCode, raw, stderrText) {
-    cleaning = false
-
-    if (exitCode !== 0) {
-      cleanError = stderrText !== "" ? stderrText : "Cleanup failed."
-      return
+  function readOutcome(category, exitCode, raw, items) {
+    if (raw.length > 65536) throw new Error("Oversized outcome")
+    var result = JSON.parse(raw)
+    if (!result || result.protocol_version !== 1 || result.request_id !== cleanRequestId
+        || result.category !== category || result.operation !== "clean")
+      throw new Error("Mismatched outcome")
+    if (category === "pacman" || category === "journal") {
+      if (result.mode !== "policy" || result.measured_delta_bytes !== null)
+        throw new Error("Invalid policy outcome")
+      if (exitCode !== 0 && result.status === "refused")
+        return { status: "refused", message: Knowledge.reason(result.reason_code) }
+      if (exitCode === 0 && result.status === "skipped" && result.reason_code === "no_candidates")
+        return { status: "skipped", message: Knowledge.reason(result.reason_code) }
+      if (exitCode !== 0 || result.status !== "completed") throw new Error("Unconfirmed policy")
+      var message = "The native policy finished."
+      if (category === "journal" && Number.isSafeInteger(result.visible_before_bytes)
+          && Number.isSafeInteger(result.visible_after_bytes) && result.visible_before_bytes >= 0
+          && result.visible_after_bytes >= 0)
+        message += " Visible usage: " + Dashboard.bytes(result.visible_before_bytes)
+          + " → " + Dashboard.bytes(result.visible_after_bytes) + "."
+      return { status: "completed", message: message }
     }
-
-    var category = reviewCategory !== "" ? reviewCategory : categoryKey
-    var freed = 0
-    try {
-      var parsed = JSON.parse(raw)
-      freed = Math.max(0, Number(parsed && parsed.size_bytes) || 0)
-    } catch (error) {
+    if (!result.counts || !Array.isArray(result.outcomes) || result.outcomes.length > items.length)
+      throw new Error("Invalid filesystem outcome")
+    var counts = { removed: 0, skipped: 0, partial: 0, failed: 0, uncertain: 0 }
+    var details = []
+    var removed = []
+    for (var i = 0; i < result.outcomes.length; i++) {
+      var outcome = result.outcomes[i]
+      if (!outcome || outcome.index !== i || !Object.prototype.hasOwnProperty.call(counts, outcome.status)
+          || typeof outcome.reason_code !== "string" || !/^[a-z_]+$/.test(outcome.reason_code))
+        throw new Error("Invalid row outcome")
+      counts[outcome.status]++
+      if (outcome.status === "removed")
+        removed.push(Dashboard.itemTitle(items[i], category === "cache"))
+      else
+        details.push(Dashboard.itemTitle(items[i], category === "cache") + " · " + outcome.status
+          + ": " + Knowledge.reason(outcome.reason_code))
     }
-
-    confirmOpen = false
-    if (freed > 0) {
-      cleanMessage = "Cleanup finished. Freed " + formatBytes(freed) + "."
-      if (stderrText !== "") {
-        cleanMessage += " Some reviewed entries were left in place."
-      }
-    } else if (stderrText !== "") {
-      cleanMessage = "No reviewed items were removed."
-    } else {
-      cleanMessage = "Cleanup complete."
+    for (var key in counts) {
+      if (counts[key] !== result.counts[key]) throw new Error("Invalid outcome count")
     }
-
-    reviewItems = []
-    reviewSize = 0
-    reviewCategory = ""
-    cacheSet(category, null)
-    currentItems = []
-    currentSize = 0
-    startScan(category)
+    if (result.outcomes.length === 0 && exitCode !== 0 && (result.status === "refused" || result.status === "failed")
+        && typeof result.reason_code === "string" && /^[a-z_]+$/.test(result.reason_code)
+        && result.reason_code !== "none")
+      return { status: result.status, message: Knowledge.reason(result.reason_code) }
+    var expected = counts.uncertain ? "uncertain" : counts.removed === items.length ? "removed"
+      : counts.removed || counts.partial ? "partial" : counts.failed ? "failed" : "skipped"
+    if (exitCode !== 0 || result.outcomes.length !== items.length || result.status !== expected)
+      throw new Error("Incomplete outcome")
+    var bytes = Number.isSafeInteger(result.estimated_removed_bytes) && result.estimated_removed_bytes >= 0
+      ? result.estimated_removed_bytes : null
+    return { status: expected, counts: counts, details: details, removed: removed, estimatedBytes: bytes,
+      message: category === "cache" ? "Result by selected cache group." : "Result by reviewed Trash entry." }
   }
 
-  function formatBytes(bytes) {
-    var value = Math.max(0, Number(bytes) || 0)
-    if (value < 1024) return Math.round(value) + " B"
-    var units = ["KB", "MB", "GB", "TB", "PB"]
-    var index = -1
-    do {
-      value /= 1024
-      index++
-    } while (value >= 1024 && index < units.length - 1)
-    var decimals = value >= 100 ? 0 : (value >= 10 ? 1 : 2)
-    return value.toFixed(decimals) + " " + units[index]
+  function handleClean(exitCode, raw) {
+    if (!cleaning || !review) return
+    var category = review.category
+    try {
+      cleanupResult = readOutcome(category, exitCode, raw, review.items)
+    } catch (error) {
+      cleanupResult = { status: "uncertain", message: "Could not verify what changed. Review Cleaner is refreshing the listing." }
+    }
+    cleaning = false
+    review = null
+    selectedPaths = []
+    invalidate(category)
+    maybeScan()
+    Qt.callLater(resultBack.forceActiveFocus)
   }
 
   onPopupOpenChanged: {
     if (!popupOpen) return
-    dataCache = emptyCache()
-    currentItems = []
-    currentSize = 0
-    scanError = ""
-    cleanMessage = ""
-    cleanError = ""
-    confirmOpen = false
-    reviewItems = []
-    reviewSize = 0
-    reviewCategory = ""
-    showCategory(tabs[activeTab].key)
+    viewGeneration++
+    now = Date.now()
+    scans = {}
+    scanErrors = {}
+    showOverview()
+  }
+
+  Timer {
+    interval: 10000
+    repeat: true
+    running: root.popupOpen
+    onTriggered: root.now = Date.now()
+  }
+
+  FileView {
+    id: cacheKnowledge
+    path: Qt.resolvedUrl("scripts/cache-knowledge.json").toString()
+    blockLoading: true
+    printErrors: false
   }
 
   BarIconButton {
@@ -346,470 +423,343 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: "󰃢"
-    tooltipText: "Review Cleaner"
+    tooltipText: root.developmentPreview ? "Review Cleaner · Development preview" : "Review Cleaner"
     active: root.popupOpen
     onPressed: root.toggle()
   }
 
   Process {
     id: scanProcess
-    stdout: StdioCollector {
-      id: scanOut
-      waitForEnd: true
-    }
-    stderr: StdioCollector {
-      id: scanErr
-      waitForEnd: true
-    }
-    onExited: function(exitCode) {
-      root.handleScan(root.scanCategory, exitCode, scanOut.text, scanErr.text.trim())
+    objectName: "scanProcess"
+    stdout: StdioCollector { id: scanOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onStarted: scanLaunchTimeout.stop()
+    onRunningChanged: if (!running) Qt.callLater(root.maybeScan)
+    onExited: function(exitCode, exitStatus) {
+      scanLaunchTimeout.stop()
+      root.handleScan(exitStatus === 0 ? exitCode : -1, scanOut.text)
     }
   }
-
+  Timer {
+    id: scanLaunchTimeout
+    interval: 5000
+    onTriggered: {
+      root.handleScan(-1, "")
+      scanProcess.running = false
+    }
+  }
   Process {
     id: cleanProcess
-    stdout: StdioCollector {
-      id: cleanOut
-      waitForEnd: true
+    stdout: StdioCollector { id: cleanOut; waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onStarted: cleanLaunchTimeout.stop()
+    onRunningChanged: if (!running) Qt.callLater(root.maybeScan)
+    onExited: function(exitCode, exitStatus) {
+      cleanLaunchTimeout.stop()
+      root.handleClean(exitStatus === 0 ? exitCode : -1, cleanOut.text)
     }
-    stderr: StdioCollector {
-      id: cleanErr
-      waitForEnd: true
-    }
-    onExited: function(exitCode) {
-      root.handleClean(exitCode, cleanOut.text, cleanErr.text.trim())
+  }
+  Timer {
+    id: cleanLaunchTimeout
+    interval: 5000
+    onTriggered: {
+      root.handleClean(-1, "")
+      cleanProcess.running = false
     }
   }
 
   PopupCard {
+    objectName: "reviewCleanerPopup"
     id: popup
     anchorItem: root
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(520))
-    contentHeight: popup.fittedContentHeight(mainColumn.implicitHeight, Style.space(620))
+    contentWidth: popup.fittedContentWidth(Style.space(620))
+    contentHeight: popup.cappedContentHeight(Style.space(root.cleanupResult ? 395
+      : root.confirmOpen ? 530 : root.destination && !inspectGuide.expanded ? 530 : 585))
 
     Item {
       anchors.fill: parent
+      objectName: "reviewCleanerCard"
+      Keys.onEscapePressed: root.goBack()
 
-      Column {
-        id: mainColumn
+      Row {
+        id: header
         width: parent.width
-        spacing: Style.space(10)
-        enabled: !root.confirmOpen
-
-        Row {
-          width: parent.width
-          spacing: Style.space(10)
-
-          Column {
-            width: parent.width - refreshButton.width - Style.space(10)
-            spacing: Style.space(2)
-
-            Text {
-              text: "Review Cleaner"
-              textFormat: Text.PlainText
-              color: root.foreground
-              font.family: root.family
-              font.pixelSize: Style.font.title
-              font.bold: true
-            }
-
-            Text {
-              width: parent.width
-              text: "See exactly what would be removed before anything is deleted."
-              textFormat: Text.PlainText
-              color: root.dim
-              font.family: root.family
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.Wrap
-            }
-          }
-
-          Button {
-            id: refreshButton
-            text: "Refresh"
-            foreground: root.foreground
-            enabled: !root.scanning && !root.cleaning
-            onClicked: root.rescan()
-          }
+        spacing: Style.space(8)
+        Button {
+          id: navBack
+          objectName: "dashboardBack"
+          visible: !!root.destination
+          enabled: !root.cleaning
+          text: Commons.I18n.rightToLeft ? "→" : "←"
+          Accessible.name: "Go back"
+          focusable: true
+          bordered: true
+          anchors.verticalCenter: parent.verticalCenter
+          onClicked: root.goBack()
         }
-
-        PanelSeparator { foreground: root.foreground }
-
-        Row {
-          id: tabRow
-          width: parent.width
-          spacing: Style.space(4)
-
-          Repeater {
-            model: root.tabs
-            delegate: Button {
-              required property var modelData
-              required property int index
-
-              width: (tabRow.width - Style.space(4) * (root.tabs.length - 1)) / root.tabs.length
-              height: Style.space(34)
-              text: modelData.label
-              fontSize: Style.font.bodySmall
-              selected: root.activeTab === index
-              foreground: root.foreground
-              onClicked: root.selectTab(index)
-            }
-          }
-        }
-
-        Row {
-          width: parent.width
-          spacing: Style.space(8)
-
-          Text {
-            id: totalText
-            text: root.formatBytes(root.currentSize)
-            textFormat: Text.PlainText
-            color: root.accent
-            font.family: root.family
+        Column {
+          width: Math.max(0, parent.width - (navBack.visible ? navBack.width + header.spacing : 0)
+            - (refreshButton.visible ? refreshButton.width + header.spacing : 0))
+          spacing: Style.space(3)
+          DashboardText {
+            width: parent.width
+            text: root.confirmOpen ? (root.developmentPreview ? "Review preview" : "Review your cleanup") : root.cleanupResult ? "Cleanup result"
+              : root.destination ? root.destination.label : "Review Cleaner"
             font.pixelSize: Style.font.title
             font.bold: true
           }
-
-          Text {
-            id: freedLabel
-            text: "would be freed"
-            textFormat: Text.PlainText
-            color: root.dim
-            font.family: root.family
-            font.pixelSize: Style.font.bodySmall
-            anchors.verticalCenter: totalText.verticalCenter
+          DashboardText {
+            width: parent.width
+            visible: root.developmentPreview
+            objectName: "developmentPreviewLabel"
+            text: "Development preview · Cleanup and authorization disabled"
+            color: Commons.Color.accent
+            font.bold: true
           }
-
-          Item {
-            width: Math.max(0, parent.width - totalText.width - freedLabel.width - countText.width
-              - parent.spacing * 3)
-            height: 1
+          DashboardText {
+            width: parent.width
+            text: root.cleaning ? (root.policyTab ? "Running policy · authorization may be required" : "Cleanup is running…")
+              : root.scanning ? "Scanning " + ({ cache: "user caches", trash: "Trash", pacman: "Pacman cache", journal: "Journal" })[root.scanCategory] + "…"
+              : root.confirmOpen ? root.destination.label
+              : root.cleanupResult ? root.destination.label : root.destination ? root.destination.subtitle : "Understand. Review. Clean."
+            subdued: true
           }
-
-          Text {
-            id: countText
-            text: root.currentItems.length + (root.currentItems.length === 1 ? " item" : " items")
-            textFormat: Text.PlainText
-            color: root.dim
-            font.family: root.family
-            font.pixelSize: Style.font.bodySmall
-            anchors.verticalCenter: totalText.verticalCenter
+          DashboardText {
+            width: parent.width
+            visible: root.freshness !== "" && !root.confirmOpen && !root.cleanupResult
+            text: root.freshness
+            subdued: true
+            font.pixelSize: Style.font.caption
           }
         }
-
-        Text {
-          width: parent.width
-          visible: root.scanning
-          text: "Scanning…"
-          textFormat: Text.PlainText
-          color: root.dim
-          font.family: root.family
-          font.pixelSize: Style.font.bodySmall
-        }
-
-        Text {
-          width: parent.width
-          visible: root.scanError !== ""
-          text: root.scanError
-          textFormat: Text.PlainText
-          color: root.danger
-          font.family: root.family
-          font.pixelSize: Style.font.bodySmall
-          wrapMode: Text.Wrap
-        }
-
-        Text {
-          width: parent.width
-          visible: root.cleanMessage !== ""
-          text: root.cleanMessage
-          textFormat: Text.PlainText
-          color: root.accent
-          font.family: root.family
-          font.pixelSize: Style.font.bodySmall
-          wrapMode: Text.Wrap
-        }
-
-        Text {
-          width: parent.width
-          visible: root.cleanError !== ""
-          text: root.cleanError
-          textFormat: Text.PlainText
-          color: root.danger
-          font.family: root.family
-          font.pixelSize: Style.font.bodySmall
-          wrapMode: Text.Wrap
-        }
-
-        Item {
-          width: parent.width
-          // A tall empty list makes the card feel unfinished; keep it compact
-          // when there is nothing to show.
-          height: root.currentItems.length === 0 && !root.scanning
-            ? Style.space(56) : Style.space(230)
-
-          ListView {
-            id: itemList
-            anchors.fill: parent
-            clip: true
-            spacing: Style.space(4)
-            model: root.currentItems
-            delegate: Item {
-              required property var modelData
-
-              width: itemList.width
-              height: itemRow.implicitHeight + Style.space(6)
-
-              Row {
-                id: itemRow
-                width: parent.width
-                spacing: Style.space(8)
-
-                Text {
-                  id: pathText
-                  width: Math.max(0, parent.width - sizeText.implicitWidth - parent.spacing)
-                  text: modelData.path
-                  textFormat: Text.PlainText
-                  color: root.foreground
-                  font.family: root.family
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WrapAnywhere
-                }
-
-                Text {
-                  id: sizeText
-                  text: root.formatBytes(modelData.size)
-                  textFormat: Text.PlainText
-                  color: root.dim
-                  font.family: root.family
-                  font.pixelSize: Style.font.caption
-                }
-              }
-            }
-          }
-
-          Text {
-            anchors.centerIn: parent
-            visible: root.currentItems.length === 0 && !root.scanning && root.scanError === ""
-            text: "Nothing to clean here."
-            textFormat: Text.PlainText
-            color: root.dim
-            font.family: root.family
-            font.pixelSize: Style.font.bodySmall
-          }
-        }
-
         Button {
-          width: parent.width
-          height: Style.space(44)
-          text: "Review & Clean"
-          fontSize: Style.font.subtitle
-          foreground: root.accent
-          background: Util.alpha(root.accent, 0.14)
-          bordered: true
-          enabled: root.canReview && !root.cleaning
-          opacity: enabled ? 1 : 0.45
-          onClicked: root.openConfirmation()
-        }
-
-        Text {
-          width: parent.width
-          text: root.categoryKey === "pacman"
-            ? "Pacman cleanup is report-only in v1. This tab never deletes packages."
-            : root.categoryKey === "journal"
-              ? "After confirmation, a PolicyKit prompt authorizes journalctl --vacuum-size=50M. The preview is best-effort; journalctl has no true dry-run."
-              : root.categoryKey === "trash"
-                ? "Confirmation removes only the listed Trash entries and their .trashinfo records. Their full trees are verified against the reviewed snapshot; later changes are left alone."
-                : "Confirmation removes only the listed top-level entries under ~/.cache, except ~/.cache/omarchy and ~/.cache/quickshell. Their full trees are verified against the reviewed snapshot; later changes are left alone."
-          textFormat: Text.PlainText
-          color: root.dim
-          font.family: root.family
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.Wrap
+          id: refreshButton
+          visible: !root.confirmOpen && !root.cleanupResult
+          text: "Refresh"
+          focusable: true
+          enabled: !root.scanning
+          anchors.verticalCenter: parent.verticalCenter
+          onClicked: root.refresh()
         }
       }
 
-      Rectangle {
-        id: confirmOverlay
-        anchors.fill: parent
-        visible: root.confirmOpen
-        color: Util.alpha(Commons.Color.background, 0.82)
-        z: 100
-
-        MouseArea {
-          anchors.fill: parent
-          onClicked: {}
+      DashboardViewport {
+        id: dashboard
+        objectName: "overviewDashboard"
+        anchors.top: header.bottom
+        anchors.topMargin: Style.space(10)
+        anchors.bottom: parent.bottom
+        width: parent.width
+        visible: !root.destination
+        StorageSummary {
+          width: parent.width
+          metrics: [{label: "Estimated cleanup candidates", value: root.overviewSegments.length
+            ? Dashboard.bytes(root.overviewBytes) : root.scanning ? "Scanning…" : "Unavailable"}]
+          breakdown: root.overviewSegments
+          note: "Reviewed-file estimates · Pacman and Journal policies excluded"
+            + (root.overviewSegments.length > 0 && root.overviewSegments.length < Dashboard.estimateKeys.length
+              ? "\nSome estimates are not yet available." : "")
         }
-
-        BorderSurface {
-          anchors.centerIn: parent
-          width: Math.min(parent.width - Style.space(16), Style.space(460))
-          height: Math.min(parent.height - Style.space(16),
-            modalColumn.implicitHeight + Style.space(28))
-          color: root.surface
-          borderSpec: Border.controlSpec("normal", root.foreground, root.accent)
-          radius: Style.cornerRadius
-
-          Column {
-            id: modalColumn
-            anchors.fill: parent
-            anchors.margins: Style.space(14)
-            spacing: Style.space(8)
-
-            Text {
-              text: "Confirm cleanup"
-              textFormat: Text.PlainText
-              color: root.foreground
-              font.family: root.family
-              font.pixelSize: Style.font.subtitle
-              font.bold: true
-            }
-
-            Text {
+        DashboardText { text: "Cleanup categories"; font.bold: true; font.pixelSize: Style.font.subtitle }
+        Column {
+          width: parent.width
+          Repeater {
+            model: Dashboard.destinations
+            CategoryRow {
+              required property var modelData
+              objectName: "destination-" + modelData.key
               width: parent.width
-              text: root.labelFor(root.reviewCategory) + " · "
-                + root.formatBytes(root.reviewSize) + " · "
-                + root.reviewItems.length
-                + (root.reviewItems.length === 1 ? " item" : " items")
-              textFormat: Text.PlainText
-              color: root.dim
-              font.family: root.family
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.Wrap
-            }
-
-            Text {
-              width: parent.width
-              visible: root.reviewCategory === "pacman"
-              text: "Pacman cleanup is report-only in v1. Confirming will not delete anything."
-              textFormat: Text.PlainText
-              color: root.danger
-              font.family: root.family
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.Wrap
-            }
-
-            Text {
-              width: parent.width
-              visible: root.reviewCategory === "journal"
-              text: "This requests PolicyKit authorization, then runs journalctl --vacuum-size=50M to remove archived journals. Active journals remain in use; cancel or deny the prompt to leave them unchanged."
-              textFormat: Text.PlainText
-              color: root.danger
-              font.family: root.family
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.Wrap
-            }
-
-            Text {
-              width: parent.width
-              visible: root.reviewCategory === "trash"
-              text: "Only the exact Trash entries listed below and their .trashinfo records will be removed. Each entry's full tree (paths, types, sizes, inodes, and timestamps) is verified against the reviewed snapshot; anything added or changed after this list was built is left alone."
-              textFormat: Text.PlainText
-              color: root.danger
-              font.family: root.family
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.Wrap
-            }
-
-            Text {
-              width: parent.width
-              visible: root.reviewCategory === "cache"
-              text: "Only the exact top-level ~/.cache entries listed below will be removed. omarchy and quickshell are never included. Each entry's full tree (paths, types, sizes, inodes, and timestamps) is verified against the reviewed snapshot; anything added or changed after this list was built is left alone."
-              textFormat: Text.PlainText
-              color: root.danger
-              font.family: root.family
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.Wrap
-            }
-
-            ListView {
-              id: confirmList
-              width: parent.width
-              height: Math.min(contentHeight, Style.space(220))
-              clip: true
-              spacing: Style.space(4)
-              model: root.reviewItems
-              delegate: Item {
-                required property var modelData
-
-                width: confirmList.width
-                height: confirmRow.implicitHeight + Style.space(6)
-
-                Row {
-                  id: confirmRow
-                  width: parent.width
-                  spacing: Style.space(8)
-
-                  Text {
-                    width: Math.max(0, parent.width - confirmSize.implicitWidth - parent.spacing)
-                    text: modelData.path
-                    textFormat: Text.PlainText
-                    color: root.foreground
-                    font.family: root.family
-                    font.pixelSize: Style.font.bodySmall
-                    wrapMode: Text.WrapAnywhere
-                  }
-
-                  Text {
-                    id: confirmSize
-                    text: root.formatBytes(modelData.size)
-                    textFormat: Text.PlainText
-                    color: root.dim
-                    font.family: root.family
-                    font.pixelSize: Style.font.caption
-                  }
-                }
-              }
-            }
-
-            Text {
-              width: parent.width
-              visible: root.cleanError !== ""
-              text: root.cleanError
-              textFormat: Text.PlainText
-              color: root.danger
-              font.family: root.family
-              font.pixelSize: Style.font.bodySmall
-              wrapMode: Text.Wrap
-            }
-
-            Row {
-              width: parent.width
-              spacing: Style.space(6)
-
-              Item {
-                width: Math.max(0, parent.width - cancelButton.width - confirmButton.width
-                  - parent.spacing * 2)
-                height: 1
-              }
-
-              Button {
-                id: cancelButton
-                text: "Cancel"
-                foreground: root.foreground
-                enabled: !root.cleaning
-                onClicked: root.cancelConfirmation()
-              }
-
-              Button {
-                id: confirmButton
-                text: root.reviewCategory === "pacman"
-                  ? "Close"
-                  : (root.cleaning ? "Cleaning…" : "Confirm cleanup")
-                foreground: root.reviewCategory === "pacman" ? root.foreground : root.danger
-                background: root.reviewCategory === "pacman"
-                  ? "transparent"
-                  : Util.alpha(root.danger, 0.14)
-                bordered: root.reviewCategory !== "pacman"
-                enabled: !root.cleaning
-                onClicked: root.confirmCleanup()
-              }
+              heading: modelData.label
+              summary: modelData.subtitle
+              symbol: modelData.icon
+              value: root.summaryFor(modelData.key)
+              onClicked: root.openDestination(modelData.key)
             }
           }
         }
+        PanelSeparator { width: parent.width }
+        DashboardText { width: parent.width; text: "Nothing is cleaned without your confirmation."; subdued: true }
+      }
+
+      DashboardViewport {
+        id: inspection
+        objectName: "inspectionList"
+        anchors.top: header.bottom
+        anchors.topMargin: Style.space(10)
+        anchors.bottom: reviewButton.top
+        anchors.bottomMargin: Style.space(8)
+        width: parent.width
+        visible: !!root.destination && !root.confirmOpen && !root.cleanupResult
+        StorageSummary {
+          width: parent.width
+          metrics: root.policyTab ? [root.categoryKey === "journal"
+            ? { label: "Visible journal usage", value: Dashboard.bytes(root.visibleUsage) }
+            : { label: "Advisory preview", value: root.currentScan ? root.currentScan.candidate_count + " entries" : "Unavailable" }]
+            : [{ label: "Eligible estimate", value: root.destination ? Dashboard.bytes(Dashboard.estimate(root.destinationKey, root.scans)) : "Unavailable" },
+               { label: "Selected estimate", value: Dashboard.bytes(root.selectedSize) }]
+          note: root.policyTab ? (root.categoryKey === "journal" ? "50 MiB policy · no exact deletion list"
+            : "Keep three versions · the policy re-evaluates the cache")
+            : "Logical byte estimates, not measured reclaimed space"
+        }
+        DashboardText {
+          width: parent.width
+          visible: text !== ""
+          text: root.scanError || (root.policyReason ? Knowledge.reason(root.policyReason) : "")
+          color: root.scanError || (root.policyReason && root.policyReason !== "ready")
+            ? Commons.Color.warning : Commons.Color.popups.text
+        }
+        KnowledgePanel {
+          id: inspectGuide
+          objectName: "inspectionKnowledgePanel"
+          width: parent.width
+          metadata: root.sharedCacheKnowledge
+          keys: root.destinationKey === "yay" ? ["yayArchives", "yayLogs"]
+            : root.destinationKey === "mise" ? ["mise", "miseTools"]
+            : root.destinationKey === "cache" ? ["cache", "thumbnails", "fontconfig", "unknown", "protected"]
+            : [root.categoryKey || "unknown"]
+          statusText: root.policyReason ? Knowledge.reason(root.policyReason) : ""
+        }
+        Column {
+          width: parent.width
+          visible: root.categoryKey !== "journal"
+          DashboardText { text: root.policyTab ? "Preview entries" : "Available for review"; font.bold: true }
+          DashboardText {
+            width: parent.width
+            visible: !!root.currentScan && !root.currentItems.some(function(item) {
+              return root.policyTab || item.eligibility === "eligible"
+            })
+            text: root.policyTab ? "No preview entries." : "No eligible entries in this category."
+            subdued: true
+          }
+          Repeater {
+            model: inspection.visible ? root.currentItems.filter(function(item) {
+              return root.policyTab || item.eligibility === "eligible"
+            }) : []
+            CandidateRow {
+              required property var modelData
+              objectName: "candidate-" + modelData.path.split("/").pop()
+              width: parent.width
+              entry: modelData
+              cache: root.categoryKey === "cache"
+              selectable: !root.policyTab
+              selectionEnabled: !root.scanning && !root.scanStale
+              checked: root.selectedPaths.indexOf(modelData.path) !== -1
+              advisory: root.policyTab
+              showPath: !cache
+              description: cache ? (root.sharedCacheKnowledge[modelData.cacheType] || {}).contents || modelData.path : ""
+              onToggled: root.toggleSelection(modelData.path)
+            }
+          }
+        }
+        CategoryRow {
+          width: parent.width
+          visible: !root.policyTab
+          heading: "Protected and inspect-only data"
+          summary: root.categoryKey === "trash" ? "Blocked entries are left in Trash"
+            : root.destinationKey === "mise" ? "Installed tools and unsupported cache data"
+            : root.destinationKey === "yay" ? "Sources, local edits, and unverified output"
+            : "Unknown caches, Omarchy and Quickshell"
+          symbol: "󰒘"
+          onClicked: root.showProtected = !root.showProtected
+        }
+        Column {
+          width: parent.width
+          visible: root.showProtected && !root.policyTab
+          DashboardText {
+            width: parent.width
+            text: root.destinationKey === "mise" ? Knowledge.topic("miseTools", {}).eligibility
+              : root.destinationKey === "cache" ? Knowledge.topic("protected", {}).paths
+              : "Only entries that pass review are offered for cleanup."
+            subdued: true
+          }
+          Repeater {
+            model: inspection.visible && root.showProtected
+              ? root.currentItems.filter(function(item) { return item.eligibility !== "eligible" }) : []
+            CandidateRow {
+              required property var modelData
+              width: parent.width
+              entry: modelData
+              description: Knowledge.reason(modelData.reason)
+            }
+          }
+        }
+      }
+
+      Button {
+        id: reviewButton
+        objectName: "reviewSelectionButton"
+        anchors.bottom: parent.bottom
+        width: parent.width
+        visible: inspection.visible
+        text: {
+          if (root.categoryKey === "pacman" && !root.developmentPreview) {
+            if (root.policyReason === "helper_unavailable") return "Optional Pacman helper required"
+            if (root.policyReason === "no_candidates") return "No older archives to review"
+          }
+          if (root.policyTab) return "Review policy"
+          if (root.categoryKey === "trash")
+            return "Review " + root.selectedItems.length + (root.selectedItems.length === 1 ? " selected entry" : " selected entries")
+          return "Review " + root.selectedItems.length + (root.selectedItems.length === 1 ? " selected group" : " selected groups")
+        }
+        bordered: true
+        focusable: true
+        foreground: Commons.Color.accent
+        background: Util.alpha(Commons.Color.accent, 0.12)
+        enabled: root.canReview
+        onClicked: root.openConfirmation()
+      }
+
+      Loader {
+        id: reviewScreen
+        objectName: "reviewScreen"
+        active: root.confirmOpen
+        focus: active
+        anchors.top: header.bottom
+        anchors.topMargin: Style.space(10)
+        anchors.bottom: parent.bottom
+        width: parent.width
+        sourceComponent: CleanupReview {
+          category: root.review ? root.review.category : ""
+          entries: root.reviewItems
+          estimate: root.reviewSize
+          metadata: root.sharedCacheKnowledge
+          readOnly: root.developmentPreview
+          busy: root.cleaning
+          expired: root.reviewExpired
+          error: root.reviewExpired && !root.cleaning ? "This scan is older than five minutes. Go back and refresh." : root.confirmError
+          onCancelled: root.cancelConfirmation()
+          onConfirmed: root.confirmCleanup()
+        }
+      }
+
+      DashboardViewport {
+        anchors.top: header.bottom
+        anchors.topMargin: Style.space(10)
+        anchors.bottom: resultBack.top
+        anchors.bottomMargin: Style.space(8)
+        width: parent.width
+        visible: !!root.cleanupResult
+        Loader {
+          width: parent.width
+          active: !!root.cleanupResult
+          sourceComponent: CleanupResults {
+            objectName: "cleanupResultPanel"
+            outcome: root.cleanupResult || {}
+          }
+        }
+      }
+      Button {
+        id: resultBack
+        anchors.bottom: parent.bottom
+        width: parent.width
+        visible: !!root.cleanupResult
+        text: "Back to category"
+        bordered: true
+        focusable: true
+        onClicked: root.goBack()
       }
     }
   }

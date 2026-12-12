@@ -1,0 +1,19 @@
+# Optional Arch package. Copy the audited artifacts and license next to this recipe.
+pkgname=omarchy-review-cleaner-pacman
+pkgver=2.0.0
+pkgrel=1
+pkgdesc='Optional PolicyKit helper for the standard Pacman archive cache'
+arch=('any')
+license=('MIT')
+depends=('bash' 'coreutils' 'findutils' 'pacman' 'pacman-contrib' 'polkit')
+source=('review-cleaner-pacman' 'org.omarchy.reviewcleaner.pacman.policy' 'LICENSE')
+sha256sums=('67cc58de25604383406b7e962ba92710dd810908a1dc614aa034f753d41d9b86'
+            '93543d89d89c8236816f1b637bd013dc0dcc6f2b2f22d4fc06498f1cf9d10a7d'
+            '0b33d509ee51352422a656cc00d231406158d193a029b9afa0dcf2ed9e40ad8d')
+
+package() {
+  install -Dm755 "$srcdir/review-cleaner-pacman" "$pkgdir/usr/libexec/review-cleaner-pacman"
+  install -Dm644 "$srcdir/org.omarchy.reviewcleaner.pacman.policy" \
+    "$pkgdir/usr/share/polkit-1/actions/org.omarchy.reviewcleaner.pacman.policy"
+  install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

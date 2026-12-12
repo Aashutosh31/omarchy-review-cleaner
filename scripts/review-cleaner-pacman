@@ -1,0 +1,288 @@
+#!/usr/bin/bash -p
+# The root entry point must be installed as /usr/libexec/review-cleaner-pacman
+# by an administrator. Never invoke the plugin checkout with pkexec.
+set -u -o pipefail
+export LC_ALL=C PATH=/usr/bin
+unset BASH_ENV ENV LIBRARY CDPATH
+umask 077
+
+readonly cache=/var/cache/pacman/pkg db=/var/lib/pacman
+readonly config=/etc/pacman.conf lock=/var/lib/pacman/db.lck
+readonly bytes_limit=2097152 count_limit=8192
+readonly -a roots=(/ /var /var/cache /var/cache/pacman "$cache" /var/lib "$db" /etc "$config")
+readonly -a policy=(--keep 3 --cachedir "$cache" --nocolor)
+declare -A archives=() versions=() candidates=() archive_groups=() archive_versions=()
+
+finish() {
+  printf '%s\n' "$1"
+  exit "${2:-1}"
+}
+
+root_records() {
+  local type device inode owner permissions path index=0
+  local records
+  records=$(/usr/bin/stat --printf='%F:%d:%i:%u:%a\n' -- "${roots[@]}" 2>/dev/null) || return 1
+  while IFS=: read -r type device inode owner permissions; do
+    path=${roots[index]}
+    [[ "$owner" == 0 && "$permissions" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$permissions & 022) == 0 )) || return 1
+    if [[ "$path" == "$config" ]]; then
+      [[ "$type" == 'regular file' ]] || return 1
+    else
+      [[ "$type" == directory ]] || return 1
+    fi
+    index=$((index + 1))
+  done <<< "$records"
+  printf '%s' "$records"
+}
+
+mount_table() {
+  local table
+  table=$(/usr/bin/head -c "$((bytes_limit + 1))" /proc/self/mountinfo && printf '.') || return 1
+  [[ "$table" == *$'\n.' && ${#table} -le bytes_limit ]] || return 1
+  printf '%s' "$table"
+}
+
+configured_policy() {
+  local cache_dirs db_path root_dir
+  cache_dirs=$(/usr/bin/timeout -k 1 5 /usr/bin/pacman-conf --config "$config" CacheDir 2>/dev/null |
+    /usr/bin/head -c 4096) || return 1
+  db_path=$(/usr/bin/timeout -k 1 5 /usr/bin/pacman-conf --config "$config" DBPath 2>/dev/null |
+    /usr/bin/head -c 4096) || return 1
+  root_dir=$(/usr/bin/timeout -k 1 5 /usr/bin/pacman-conf --config "$config" RootDir 2>/dev/null |
+    /usr/bin/head -c 4096) || return 1
+  [[ "$root_dir" == / && "${cache_dirs%/}" == "$cache" && "${db_path%/}" == "$db" ]]
+}
+
+supported_paccache() {
+  local version
+  version=$(/usr/bin/timeout -k 1 5 /usr/bin/paccache --version 2>/dev/null | /usr/bin/head -c 4096) ||
+    return 1
+  [[ "${version%%$'\n'*}" == 'paccache 1.13.1' ]]
+}
+
+ignorable_download_directory() {
+  local record child
+  [[ "${1##*/}" =~ ^download-[A-Za-z0-9]{6}$ ]] || return 1
+  record=$(/usr/bin/stat --printf='%F:%u:%U:%a' -- "$1" 2>/dev/null) || return 1
+  [[ "$record" == directory:0:*:700 || "$record" == directory:*:alpm:700 ]] || return 1
+  # Native paccache ignores these subdirectories. A user cannot open a
+  # private alpm directory, so only the privileged pass verifies emptiness.
+  if (( EUID == 0 )); then
+    child=$(/usr/bin/timeout -k 1 2 /usr/bin/find "$1" -mindepth 1 -maxdepth 1 -printf x -quit) || return 1
+    [[ -z "$child" ]] || return 1
+  fi
+}
+
+safe_inventory() {
+  local path name key type owner mode links count=0 records
+  local pattern='^([a-z0-9@._+-]+)-([A-Za-z0-9._+]+)-([0-9]+(\.[0-9]+)?)-([A-Za-z0-9_]+)\.pkg\.tar(\.(zst|xz|gz|bz2|lrz|lzo|Z))?(\.sig)?$'
+  archives=() versions=() archive_groups=() archive_versions=()
+  /usr/bin/timeout -k 1 15 /usr/bin/find "$cache" -mindepth 1 -maxdepth 1 -print0 2>/dev/null |
+    /usr/bin/head -c "$((bytes_limit + 1))" > "$scratch/names" || return 1
+  (( $(/usr/bin/stat -c %s "$scratch/names") <= bytes_limit )) || return 1
+  while IFS= read -r -d '' path; do
+    count=$((count + 1))
+    (( count <= count_limit )) || return 1
+    name=${path##*/}
+    case "$name" in
+      download-*) ignorable_download_directory "$path" || return 1
+                  continue ;;
+      *.pkg.tar*) ;;
+      *) continue ;;
+    esac
+    [[ "$path" == "$cache/$name" && "$name" =~ $pattern ]] || return 1
+    key=${BASH_REMATCH[1]}:${BASH_REMATCH[2]}:${BASH_REMATCH[3]}:${BASH_REMATCH[5]}
+    if [[ "$name" != *.sig ]]; then
+      [[ -z "${versions[$key]-}" ]] || return 1
+      versions["$key"]=1
+      archive_groups["$path"]=${BASH_REMATCH[1]}:${BASH_REMATCH[5]}
+      archive_versions["$path"]=${BASH_REMATCH[2]}-${BASH_REMATCH[3]}
+    fi
+    records=$(/usr/bin/stat --printf='%F:%u:%a:%h:%d:%i:%s:%y:%z' -- "$path" 2>/dev/null) || return 1
+    IFS=: read -r type owner mode links _ <<< "$records"
+    [[ ( "$type" == 'regular file' || "$type" == 'regular empty file' ) &&
+        "$owner" == 0 && "$links" == 1 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$mode & 022) == 0 )) || return 1
+    archives["$path"]=$records
+  done < "$scratch/names"
+}
+
+retention_verified() {
+  local path group version previous retained comparison
+  local -a bucket=()
+  local -A newest_pruned=() retained_versions=() retained_count=()
+  for path in "${!candidates[@]}"; do
+    [[ "$path" != *.sig ]] || continue
+    group=${archive_groups[$path]}
+    version=${archive_versions[$path]}
+    previous=${newest_pruned[$group]-}
+    if [[ -n "$previous" ]]; then
+      comparison=$(/usr/bin/vercmp "$version" "$previous") || return 1
+      [[ "$comparison" == 1 ]] || continue
+    fi
+    newest_pruned["$group"]=$version
+  done
+  for path in "${!archive_versions[@]}"; do
+    [[ -z "${candidates[$path]-}" ]] || continue
+    group=${archive_groups[$path]}
+    [[ -n "${newest_pruned[$group]-}" ]] || continue
+    (( ${retained_count[$group]:-0} < 3 )) || continue
+    version=${archive_versions[$path]}
+    comparison=$(/usr/bin/vercmp "$version" "${newest_pruned[$group]}") || return 1
+    [[ "$comparison" == 1 ]] || continue
+    IFS=' ' read -r -a bucket <<< "${retained_versions[$group]-}"
+    for retained in "${bucket[@]}"; do
+      comparison=$(/usr/bin/vercmp "$version" "$retained") || return 1
+      if [[ "$comparison" == 0 ]]; then continue 2; fi
+    done
+    retained_versions["$group"]="${retained_versions[$group]-} $version"
+    retained_count["$group"]=$(( ${retained_count[$group]:-0} + 1 ))
+  done
+  for group in "${!newest_pruned[@]}"; do
+    (( ${retained_count[$group]:-0} >= 3 )) || return 1
+  done
+}
+
+discover() {
+  local header field trailer="" count=0
+  candidates=()
+  /usr/bin/timeout -k 1 30 /usr/bin/paccache --dryrun -vv -z "${policy[@]}" 2>/dev/null |
+    /usr/bin/head -c "$((bytes_limit + 1))" > "$scratch/preview" || return 1
+  (( $(/usr/bin/stat -c %s "$scratch/preview") <= bytes_limit )) || return 1
+  {
+    IFS= read -r header || return 1
+    if [[ "$header" == '==> no candidate packages found for pruning' ]]; then
+      if IFS= read -r -d '' trailer || [[ -n "$trailer" ]]; then return 1; fi
+      return 0
+    fi
+    [[ "$header" == '==> Candidate packages:' ]] || return 1
+    while IFS= read -r -d '' field; do
+      [[ "$field" == "$cache/"* && -n "${archives[$field]-}" && -z "${candidates[$field]-}" ]] || return 1
+      candidates["$field"]=1
+      if [[ "$field" != *.sig ]]; then count=$((count + 1)); fi
+    done
+    local summary=$'\n'"==> finished dry run: $count candidates (disk space saved: "
+    (( count > 0 )) && [[ "$field" == "$summary"*")"$'\n' && "${field#"$summary"}" != *$'\n'*$'\n'* ]] || return 1
+  } < "$scratch/preview"
+  for field in "${!candidates[@]}"; do
+    if [[ "$field" == *.sig && -z "${candidates[${field%.sig}]-}" ]]; then return 1; fi
+  done
+}
+
+owns_lock() {
+  [[ -n "$lock_identity" && $(lock_record "$reservation") == "$lock_identity" &&
+     $(lock_record "$lock") == "$lock_identity" ]]
+}
+
+lock_record() {
+  /usr/bin/stat --printf='%F:%d:%i:%u:%a' -- "$1" 2>/dev/null
+}
+
+release_lock() {
+  owns_lock && /usr/bin/unlink -- "$lock" 2>/dev/null
+}
+
+cleanup() {
+  if owns_lock; then release_lock || :; fi
+  if [[ -n "$reservation" && $(lock_record "$reservation") == "$lock_identity" ]]; then
+    /usr/bin/unlink -- "$reservation" 2>/dev/null || :
+  fi
+  /usr/bin/rm -f -- "$scratch/names" "$scratch/preview" 2>/dev/null
+  /usr/bin/rmdir -- "$scratch" 2>/dev/null || :
+}
+
+[[ $# == 1 ]] || finish invalid_request
+operation=$1
+case "$operation:$EUID" in
+  prune:0) ;;
+  check-version:0) finish invalid_request ;;
+  check-version:*)
+    supported_paccache || finish unsupported_paccache
+    finish supported 0 ;;
+  preview:0) finish invalid_request ;;
+  preview:*) ;;
+  *) finish invalid_request ;;
+esac
+
+identity=$(root_records) && configured_policy || finish unsupported_configuration
+mounts=$(mount_table) || finish unsupported_configuration
+while IFS=' ' read -r _ _ _ _ target _; do
+  printf -v target '%b' "$target"
+  case "$target" in
+    /var/cache/pacman|/var/cache/pacman/*|/var/lib/pacman|/var/lib/pacman/*|/etc/pacman.conf)
+      finish unsupported_configuration ;;
+  esac
+done <<< "${mounts%$'\n.'}"
+supported_paccache || finish unsupported_paccache
+[[ ! -e "$lock" && ! -L "$lock" ]] || finish transaction_busy
+
+scratch=$(/usr/bin/mktemp -d /tmp/review-cleaner-pacman.XXXXXXXX) || finish scratch_unavailable
+lock_identity=""
+reservation=""
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [[ "$operation" == prune ]]; then
+  # Record the inode before publishing a no-clobber hard link at libalpm's
+  # lock name. EXIT can identify our lock even if TERM arrives as ln returns.
+  reservation=$(/usr/bin/mktemp "$db/.review-cleaner-lock.XXXXXXXX") || finish transaction_lock_unavailable
+  lock_identity=$(lock_record "$reservation") || finish transaction_lock_unavailable
+  [[ "$lock_identity" == 'regular empty file:'*':0:600' ]] || finish transaction_lock_unavailable
+  IFS= read -r boot_id < /proc/sys/kernel/random/boot_id || finish transaction_lock_unavailable
+  printf 'Review Cleaner Pacman lock v1\nboot_id=%s\npid=%s\n' "$boot_id" "$$" > "$reservation" ||
+    finish transaction_lock_unavailable
+  lock_identity=$(lock_record "$reservation") || finish transaction_lock_unavailable
+  [[ "$lock_identity" == 'regular file:'*':0:600' ]] || finish transaction_lock_unavailable
+  if ! /usr/bin/ln -T -- "$reservation" "$lock" 2>/dev/null; then
+    [[ ! -e "$lock" && ! -L "$lock" ]] || finish transaction_busy
+    finish transaction_lock_unavailable
+  fi
+  owns_lock || finish transaction_lock_unavailable
+fi
+[[ $(root_records) == "$identity" && $(mount_table) == "$mounts" ]] && configured_policy ||
+  finish configuration_changed
+safe_inventory && discover && retention_verified || finish preview_unverifiable
+if [[ "$operation" == preview ]]; then
+  [[ ! -e "$lock" && ! -L "$lock" ]] || finish transaction_busy
+  [[ $(root_records) == "$identity" && $(mount_table) == "$mounts" ]] && configured_policy ||
+    finish configuration_changed
+  printf 'ready\0'
+  if (( ${#candidates[@]} )); then printf '%s\0' "${!candidates[@]}"; fi
+  exit 0
+fi
+if (( ${#candidates[@]} == 0 )); then
+  release_lock || finish transaction_lock_unavailable
+  finish no_candidates 0
+fi
+declare -A retained=() reviewed=()
+for archive in "${!archives[@]}"; do
+  reviewed["$archive"]=${archives[$archive]}
+  if [[ -z "${candidates[$archive]-}" ]]; then
+    retained["$archive"]=${archives[$archive]}
+  fi
+done
+[[ $(root_records) == "$identity" && $(mount_table) == "$mounts" ]] &&
+  owns_lock &&
+  configured_policy || finish configuration_changed
+
+# Catch non-libalpm writers that changed a candidate or a retained archive
+# during the native preview. The native policy still has a final race window.
+safe_inventory && (( ${#reviewed[@]} == ${#archives[@]} )) || finish inventory_changed
+for archive in "${!reviewed[@]}"; do
+  [[ "${archives[$archive]-}" == "${reviewed[$archive]}" ]] || finish inventory_changed
+done
+[[ $(root_records) == "$identity" && $(mount_table) == "$mounts" ]] && owns_lock ||
+  finish configuration_changed
+
+# No argv from the plugin affects the privileged command.
+/usr/bin/timeout -k 1 90 /usr/bin/paccache --remove "${policy[@]}" >/dev/null 2>&1 ||
+  finish cleanup_uncertain
+[[ $(root_records) == "$identity" && $(mount_table) == "$mounts" ]] &&
+  owns_lock && safe_inventory && discover && (( ${#candidates[@]} == 0 )) || finish cleanup_uncertain
+(( ${#retained[@]} == ${#archives[@]} )) || finish cleanup_uncertain
+for archive in "${!retained[@]}"; do
+  [[ "${archives[$archive]-}" == "${retained[$archive]}" ]] || finish cleanup_uncertain
+done
+release_lock || finish cleanup_uncertain
+finish completed 0

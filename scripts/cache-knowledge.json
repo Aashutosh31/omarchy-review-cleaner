@@ -1,0 +1,30 @@
+{
+  "thumbnails": {
+    "label": "Thumbnail Cache",
+    "contents": "Generated previews of local files.",
+    "purpose": "Makes folder and file previews load faster.",
+    "consequence": "Previews may load more slowly next time.",
+    "recovery": "Applications can rebuild previews when the originals are available."
+  },
+  "fontconfig": {
+    "label": "Fontconfig Cache",
+    "contents": "Generated indexes of available fonts.",
+    "purpose": "Speeds up font discovery by applications.",
+    "consequence": "The next font lookup may take longer.",
+    "recovery": "Fontconfig rebuilds its indexes from the installed fonts."
+  },
+  "yay": {
+    "label": "Yay Build Cache",
+    "contents": "Locally built packages and rotated build logs.",
+    "purpose": "Cached packages can be reused; logs help troubleshoot builds.",
+    "consequence": "Keeps at least three newer verified versions of any package it prunes. Old logs may no longer be available.",
+    "recovery": "Yay can rebuild packages if their sources remain available. Another build generates new logs."
+  },
+  "mise": {
+    "label": "Mise Stale Cache",
+    "contents": "Cached lists of available Node.js and Python versions.",
+    "purpose": "Avoids fetching the lists repeatedly.",
+    "consequence": "The next lookup may have to fetch the list again.",
+    "recovery": "Mise refetches the lists when needed; that may require network access."
+  }
+}
