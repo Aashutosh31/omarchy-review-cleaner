@@ -698,6 +698,7 @@ BarWidget {
           if (root.categoryKey === "pacman" && !root.developmentPreview) {
             if (root.policyReason === "helper_unavailable") return "Optional Pacman helper required"
             if (root.policyReason === "no_candidates") return "No older archives to review"
+            if (root.policyReason === "unsupported_configuration") return "Pacman cache layout unsupported"
           }
           if (root.policyTab) return "Review policy"
           if (root.categoryKey === "trash")

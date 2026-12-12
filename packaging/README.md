@@ -5,6 +5,12 @@ standard Pacman cache without it and never installs or upgrades it. Install it
 only if you want the widget to prune Pacman's standard cache. Trash, User
 Cache, Yay, Mise and Journal do not use this package.
 
+The helper requires Pacman's standard root, cache and database paths. A
+separately mounted cache or database is unsupported even at the standard
+path, including a Btrfs subvolume mounted at `/var/cache/pacman/pkg`. If
+the widget reports an unsupported cache layout, installing the helper
+will not enable pruning.
+
 ## Build and install on Arch
 
 From the trusted **v2.0.0** source checkout, stage the recipe and its local

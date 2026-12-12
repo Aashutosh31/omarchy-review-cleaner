@@ -43,9 +43,10 @@ confirmation runs the fixed removal policy: retain the three newest archive
 versions for each package and architecture in `/var/cache/pacman/pkg`. The
 policy does not uninstall packages. The helper uses `/etc/pacman.conf` to
 verify the standard system root, cache and `/var/lib/pacman` database. Custom
-configuration, unsupported archive names or versions, missing authorization
-components, and unsafe cache contents do not enable cleanup. If the helper
-is unavailable, any verified candidates remain visible as a preview. If
+configuration, dedicated mounts at the cache or database (including Btrfs
+subvolume mounts), unsupported archive names or versions, missing
+authorization components, and unsafe cache contents do not enable cleanup.
+If the helper is unavailable, any verified candidates remain visible as a preview. If
 there are no candidates, the button explains that there are no older
 archives to review. Neither state requests administrator approval.
 
