@@ -42,8 +42,10 @@ sudo pacman -R omarchy-review-cleaner-pacman
 
 ## Package and authorization contract
 
-Always match the plugin and package releases. The package owns these two
-runtime paths; do not run the helper from a plugin checkout as root:
+The plugin checks the exact helper and action contents. The `2.0.0-1` helper
+also matches the `2.0.1` plugin; this hotfix does not change the privileged
+payload. The package owns these two runtime paths; do not run the helper
+from a plugin checkout as root:
 
 | Path | Owner and mode |
 |---|---|

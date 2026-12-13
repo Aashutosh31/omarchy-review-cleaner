@@ -1,4 +1,4 @@
-# Review Cleaner 2.0.0
+# Review Cleaner 2.0.1
 
 A small broom in the Omarchy bar that opens a review-first disk cleanup card.
 Trash offers a reviewed snapshot. Pacman and Journal use separate policy
@@ -12,8 +12,10 @@ User Cache offers selectable groups of verified, regenerable files.
 - An overview with **Pacman Cache**, **User Cache**, **Yay Cache**, **Mise Cache**,
   **Trash**, and **System Journal**. The first scan runs as you open the card;
   drill into a category to review it on its own.
-- The overview adds only eligible, reviewed-file estimates. Pacman and Journal
-  have policy summaries; protected data and unavailable estimates are excluded.
+- The overview reports discovered logical storage separately from eligible and
+  protected estimates on the currently reviewed pages. Unavailable estimates
+  and pages not yet reviewed are not treated as zero. Pacman and Journal display
+  advisory preview or visible usage separately; neither is guaranteed savings.
 - The dashboard shows when the listing was last scanned. Refresh before
   confirming a scan more than five minutes old.
 - Trash shows estimated logical payload sizes and allows a second review
@@ -74,8 +76,11 @@ reclaimed filesystem space. Zero usage and unavailable usage are distinct.
 
 ### Trash
 
-Lists the top-level entries in `~/.local/share/Trash/files` with their recursive
-sizes. Nothing is selected by default. Confirming removes only the explicitly
+Lists the top-level entries in `~/.local/share/Trash/files` in name-ordered
+pages with recursive sizes for reviewed entries. Select entries individually
+or select the eligible entries on a page. Navigation clears the selection;
+refresh if external changes shift the listing. The size of a valid file is
+not a reason to block it. Confirming removes only the explicitly
 selected entries whose
 full tree, root identities, and matching `~/.local/share/Trash/info/*.trashinfo`
 state still match the review. An unchanged sidecar is removed only after
@@ -99,11 +104,12 @@ details. Open **Protected and inspect-only data** to see what was not eligible.
 | Yay local package archives | Direct unsigned makepkg packages in a verified AUR checkout under `~/.cache/yay`. Keeps at least three strictly newer verified versions per package and architecture, ordered by `vercmp`. Removing old archives removes some local downgrade or reuse options. Yay can rebuild packages if their sources are still available. |
 | Yay rotated build logs | Select a Yay checkout to remove eligible older package archives and supported, Git-ignored `prepare`, `build`, `check`, or `package` log rotations tied to a verified build. Current and tracked logs are kept. A new build generates new logs; the old diagnostics aren't recreated. |
 | Mise version-list cache | Only verified remote-version metadata directly under `~/.cache/mise/{node,python}` is eligible. Mise's native **30-day since last access** policy runs on an isolated inventory with matching access times. If it still selects the same files at confirmation, Review Cleaner removes only those exact files. Mise refetches the lists as needed; an offline lookup may have to wait for connectivity. |
+| Mesa multi-file shader cache | Verified v1 blobs with the standard hexadecimal bucket and filename, supported headers and matching payload checksums under `~/.cache/mesa_shader_cache`. The index, marker, alternate layouts and unrecognized formats are kept. Mesa can rebuild the shaders; applications may briefly stutter while it does. |
 
 `~/.cache/omarchy` and `~/.cache/quickshell` remain protected. Unknown caches
 are inspect-only, including Chromium's [profile-dependent cache paths](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md)
-and Mesa's [different shader-cache backends](https://docs.mesa3d.org/envvars.html#envvar-MESA_SHADER_CACHE_DIR);
-neither has a deletion rule. Custom absolute `XDG_CACHE_HOME` locations
+and Mesa's alternate [shader-cache backends](https://docs.mesa3d.org/envvars.html#envvar-MESA_SHADER_CACHE_DIR).
+Custom absolute `XDG_CACHE_HOME` locations
 and overlapping XDG settings, state, or data locations do not enable cleanup.
 
 ### Developer cache scope
@@ -191,7 +197,8 @@ omarchy plugin remove aashutosh31.reviewcleaner
 
 Installing the widget requires no administrator access. For Pacman **cleanup**
 (rather than preview), follow the [separate Arch package instructions](packaging/README.md)
-using the matching release. The plugin requests fresh administrator approval
+using the matching helper (`2.0.0-1` also supports plugin v2.0.1).
+The plugin requests fresh administrator approval
 for each Pacman cleanup. Journal uses the system's existing `journalctl`
 and PolicyKit; it does not need this helper. Removing the widget does not
 remove the separately installed package.
@@ -211,8 +218,9 @@ remove the separately installed package.
   approved file list to the same tree fingerprint, and unlinks only those
   files. It never follows embedded URIs or directory names. Groups with
   unverified trees, hard links or special entries are ineligible. Validation
-  for thumbnails, Fontconfig, and Mise metadata uses 4 MiB file and
-  64 MiB group limits. Yay bounds archive checks, extracted metadata output,
+  for thumbnails, Fontconfig, Mesa, and Mise metadata uses 4 MiB format-verifier
+  and 64 MiB group budgets. Large supported groups are broken into independently
+  reviewed files. Yay still bounds archive checks, extracted metadata output,
   and elapsed verification time. Very large or actively changing caches may
   be skipped.
 - Reviewed directories are not removed with `rm -rf`. The backend enumerates
@@ -287,7 +295,9 @@ outcomes. A missing or malformed result does not establish what was removed.
 Limits include 128 top-level entries, 64 KiB of cleanup arguments, 1 KiB per
 display path, and 2,048 records or 1 MiB of path data per reviewed tree. Names
 that cannot be transported safely are refused, and external command output
-is bounded. Journal and Pacman take only `v1` and a request ID, with no path
+is bounded. Trash and cache Scan return up to 32 entries per page. The
+per-tree verification bound still applies to each individual Trash directory.
+Journal and Pacman take only `v1` and a request ID, with no path
 list or command arguments. Their outcome describes whether the policy ran,
 not a set of removed files.
 

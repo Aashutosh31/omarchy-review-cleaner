@@ -25,6 +25,7 @@ THUMBNAIL_SIDE = {"normal": 128, "large": 256, "x-large": 512, "xx-large": 1024}
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 THUMBNAIL_NAME = re.compile(rb"[0-9a-f]{32}\.png")
 FONTCONFIG_NAME = re.compile(rb"[0-9a-f]{32}-le64\.cache-12")
+MESA_NAME = re.compile(rb"[0-9a-f]{62}")
 PACKAGE_BASE = rb"[a-z0-9@._+-]+"
 PACKAGE_ARCHIVE = re.compile(rb"(" + PACKAGE_BASE + rb")-([A-Za-z0-9._+:]+-[0-9]+(?:\.[0-9]+)?)-"
                              rb"([A-Za-z0-9_]+)\.pkg\.tar\.(?:zst|xz|gz)")
@@ -148,14 +149,37 @@ def qualified(category, side, name, directory, expected, spend):
         return False
     with entry:
         before = os.fstat(entry.fileno())
-        limit = before.st_size if category == "thumbnails" else min(before.st_size, 4096)
+        limit = min(before.st_size, 4096) if category == "fontconfig" else before.st_size
         spend(limit)
         data = entry.read(limit)
         if len(data) != limit or identity(os.fstat(entry.fileno())) != identity(before):
             raise ValueError("unstable cache file")
         if category == "thumbnails":
             return thumbnail(data, name, side, spend)
+        if category == "mesa":
+            return mesa_blob(data)
         return fontconfig(data, name, before.st_size)
+
+
+def mesa_blob(data):
+    # Mesa multi-file cache v1: driver and GPU keys, architecture/flags,
+    # aligned item type, complemented CRC32, original length, payload.
+    if data[:1] != b"\x01":
+        return False
+    driver_end = data.find(b"\0", 1, 130)
+    if driver_end < 0 or not re.fullmatch(rb"[0-9a-f]{40,128}", data[1:driver_end]):
+        return False
+    gpu_end = data.find(b"\0", driver_end + 1, driver_end + 130)
+    if (gpu_end < 0 or not re.fullmatch(rb"[\x20-\x7e]{1,128}", data[driver_end + 1:gpu_end])
+            or data[gpu_end + 1:gpu_end + 2] != b"\x08"):
+        return False
+    offset = (gpu_end + 10 + 3) & ~3
+    if len(data) <= offset + 12:
+        return False
+    item_type, crc, original_size = struct.unpack_from("<III", data, offset)
+    # Only the observed no-metadata format; other Mesa layouts stay protected.
+    return (item_type == 0 and original_size > 0
+            and crc == (zlib.crc32(data[offset + 12:]) ^ 0xffffffff))
 
 
 def yay_default_builddir(home):
@@ -487,7 +511,7 @@ def approved(category, container, records, directory, scratch):
         if budget < 0:
             raise ValueError("cache validation budget exceeded")
 
-    pattern = THUMBNAIL_NAME if category == "thumbnails" else FONTCONFIG_NAME
+    pattern = {"thumbnails": THUMBNAIL_NAME, "fontconfig": FONTCONFIG_NAME, "mesa": MESA_NAME}[category]
     side = THUMBNAIL_SIDE[container.rsplit(b"/", 1)[-1].decode()] if category == "thumbnails" else None
     for i in range(0, len(records) - 8, 8):  # The final record is the container.
         kind, dev, ino, size, _, _, links, path = records[i:i + 8]

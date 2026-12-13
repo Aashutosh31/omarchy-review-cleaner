@@ -2,7 +2,8 @@
 # Review Cleaner backend.
 #
 # Usage:
-#   cleaner-backend.sh scan  <pacman|journal|trash|cache> v1 <request-id>
+#   cleaner-backend.sh scan  <trash|cache> v1 <request-id> [page]
+#   cleaner-backend.sh scan  <pacman|journal> v1 <request-id>
 #   cleaner-backend.sh clean <pacman|journal> v1 <request-id>
 #   cleaner-backend.sh clean <trash|cache> v1 <request-id> <path> <size> <inode> <tree> [...]
 #
@@ -67,6 +68,7 @@ readonly PACMAN_HELPER_SHA=67cc58de25604383406b7e962ba92710dd810908a1dc614aa034f
 readonly MAX_REVIEWED_ITEMS=128 MAX_REQUEST_BYTES=65536 MAX_PATH_BYTES=1024
 readonly MAX_TREE_ENTRIES=2048 MAX_TREE_PATH_BYTES=1048576 MAX_EXTERNAL_BYTES=131072
 readonly MAX_MOUNT_BYTES=1048576
+readonly SCAN_PAGE_SIZE=32 MAX_LIST_BYTES=16777216
 
 TOTAL=0
 ITEMS_JSON=""
@@ -75,6 +77,7 @@ declare -A counts=([removed]=0 [skipped]=0 [partial]=0 [failed]=0 [uncertain]=0)
 usage() {
   cat >&2 <<'EOF'
 Usage: cleaner-backend.sh scan  <pacman|journal|trash|cache> v1 <request-id>
+       cleaner-backend.sh scan <trash|cache> v1 <request-id> [page]
        cleaner-backend.sh clean <pacman|journal> v1 <request-id>
        cleaner-backend.sh clean <trash|cache> v1 <request-id> <path> <size> <inode> <tree> [...]
 EOF
@@ -116,6 +119,8 @@ emit_result() {
   local knowledge=""
   printf '{"protocol_version":1,"request_id":"%s","operation":"scan","category":"%s","completeness":"complete","root_state":"%s","size_bytes":%d,"items":[%s]' \
     "$request_id" "$category" "${root_state:-available}" "$total" "$items"
+  printf ',"page":%d,"has_more":%s,"discovered_bytes":%s,"unlisted_entries":%d' \
+    "${page:-0}" "${has_more:-false}" "${discovered:-null}" "${unlisted:-0}"
   if [[ "$category" == cache ]]; then
     # This presentation metadata is read only on Scan and has no role in Clean.
     if [[ -x /usr/bin/python3 && -f "$CACHE_KNOWLEDGE_FILE" && -r "$CACHE_KNOWLEDGE_FILE" ]]; then
@@ -493,12 +498,19 @@ trusted_pacman_helper() {
 }
 
 emit_policy_scan() {
-  printf '{"protocol_version":1,"request_id":"%s","operation":"scan","category":"%s","mode":"policy","completeness":"complete","policy_ready":%s,"reason_code":"%s","visible_usage_bytes":%s,"candidate_count":%d,"size_bytes":0,"items":[%s]}\n' \
-    "$request_id" "$category" "$1" "$2" "${3:-null}" "${4:-0}" "$ITEMS_JSON"
+  printf '{"protocol_version":1,"request_id":"%s","operation":"scan","category":"%s","mode":"policy","completeness":"complete","policy_ready":%s,"reason_code":"%s","visible_usage_bytes":%s,"candidate_count":%d,"preview_bytes":%s,"size_bytes":0,"items":[%s]}\n' \
+    "$request_id" "$category" "$1" "$2" "${3:-null}" "${4:-0}" "${5:-null}" "$ITEMS_JSON"
 }
 
 scan_pacman() {
-  local header path count=0 reason ready=false
+  local header path count=0 reason ready=false usage=null size known_sizes=0
+  if [[ -d /var/cache/pacman/pkg && ! -L /var/cache/pacman/pkg ]]; then
+    # Count visible, direct archive files; private libalpm download
+    # directories are outside this read-only estimate.
+    usage=$(timeout -k 1 4 find /var/cache/pacman/pkg -maxdepth 1 -type f \
+      -name '*.pkg.tar*' -printf '%s\n' 2>/dev/null |
+      awk '{ bytes += $1 } END { if (bytes >= 1e15) exit 1; printf "%.0f", bytes }') || usage=null
+  fi
   local limit=2097152
   if ! make_workdir; then
     report_boundary_refusal scratch_unavailable
@@ -510,7 +522,7 @@ scan_pacman() {
       unsupported_configuration|unsupported_paccache|transaction_busy|configuration_changed|scratch_unavailable) ;;
       *) reason=preview_unverifiable ;;
     esac
-    emit_policy_scan false "$reason"
+    emit_policy_scan false "$reason" "$usage"
     return
   fi
   if (( $(stat -c %s "$workdir/records") > limit )); then
@@ -521,7 +533,7 @@ scan_pacman() {
     if ! IFS= read -r -d '' header || [[ "$header" != ready ]]; then
       emit_policy_scan false preview_unverifiable
       return
-    fi
+  fi
     while IFS= read -r -d '' path; do
       if [[ "$path" != /var/cache/pacman/pkg/* || "${path#/var/cache/pacman/pkg/}" == */* ]]; then
         ITEMS_JSON=""
@@ -530,7 +542,9 @@ scan_pacman() {
       fi
       count=$((count + 1))
       if (( count <= MAX_REVIEWED_ITEMS )); then
-        add_item "$path" "$(file_size "$path")"
+        size=$(file_size "$path")
+        if [[ "$size" != null ]] && displayable_path "$path"; then known_sizes=$((known_sizes + 1)); fi
+        add_item "$path" "$size"
       fi
     done
   } < "$workdir/records"
@@ -546,7 +560,9 @@ scan_pacman() {
       ready=true reason=ready
     fi
   fi
-  emit_policy_scan "$ready" "$reason" null "$count"
+  local preview=null
+  if (( count <= MAX_REVIEWED_ITEMS && known_sizes == count )); then preview=$TOTAL; fi
+  emit_policy_scan "$ready" "$reason" "$usage" "$count" "$preview"
 }
 
 scan_journal() {
@@ -561,12 +577,14 @@ scan_journal() {
 scan_reviewed() {
   local category=$1 CATEGORY_ROOT=$2
   local BOUNDARY_PATHS BOUNDARY_RECORDS BOUNDARY_REASON HOME_DEVICE MOUNT_SNAPSHOT
-  local path metadata entries enumerator scan_reason="" count=0 root_state=available rc=0
+  local path metadata scan_reason="" count=0 root_state=available
+  local has_more=false discovered=null unlisted=0 first=$((page * SCAN_PAGE_SIZE))
   local tree_reason tree_size tree_ino tree_token eligibility
   local -A manifest_dirs
   if ! capture_boundary; then
     if [[ "$BOUNDARY_REASON" == unsafe_root ]] && category_is_absent; then
       root_state=absent
+      discovered=0
       emit_result "$category" 0 ""
       return 0
     fi
@@ -582,32 +600,34 @@ scan_reviewed() {
     report_boundary_refusal scratch_unavailable
     return 1
   fi
-  if [[ "$category" == cache ]]; then
-    cache_scan_paths > "$workdir/paths" || rc=$?
-    if (( rc != 0 )); then
-      scan_reason=enumeration_failed
-      (( rc != 65 )) || scan_reason=scan_limit
-      report_boundary_refusal "$scan_reason"
-      return 1
-    fi
-    exec {entries}< "$workdir/paths"
-  else
-    exec {entries}< <(timeout -k 1 15 find "$CATEGORY_ROOT" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
-    enumerator=$!
+  if ! { if [[ "$category" == cache ]]; then cache_scan_paths
+         else timeout -k 1 10 find "$CATEGORY_ROOT" -mindepth 1 -maxdepth 1 -print0
+         fi; } 2>/dev/null | head -c "$((MAX_LIST_BYTES + 1))" > "$workdir/paths" ||
+     (( $(stat -c %s -- "$workdir/paths") > MAX_LIST_BYTES )); then
+    report_boundary_refusal enumeration_failed
+    return 1
   fi
+  if ! timeout -k 1 8 sort -z -o "$workdir/paths" -- "$workdir/paths"; then
+    report_boundary_refusal enumeration_failed
+    return 1
+  fi
+  # Advisory accounting only. This never establishes deletion eligibility.
+  discovered=$(discovered_size "$CATEGORY_ROOT") || discovered=null
   while IFS= read -r -d '' path; do
+    if [[ "$category" == cache ]]; then path=${path:1}; fi
+    count=$((count + 1))
+    (( count > first )) || continue
+    if (( count > first + SCAN_PAGE_SIZE )); then
+      has_more=true
+      break
+    fi
     if ! boundary_is_current; then
       scan_reason=root_changed
       break
     fi
-    count=$((count + 1))
-    if (( count > MAX_REVIEWED_ITEMS )); then
-      scan_reason=scan_limit
-      break
-    fi
     if ! displayable_path "$path"; then
-      scan_reason=unsupported_filename_encoding
-      break
+      unlisted=$((unlisted + 1))
+      continue
     fi
     if [[ "$category" == cache ]]; then
       scan_cache_item "$path"
@@ -619,14 +639,11 @@ scan_reviewed() {
       eligibility=eligible
       tree_reason=reviewed
     else
-      tree_size=0 tree_ino=0 tree_token=""
+      tree_size=$(discovered_size "$path") || tree_size=null
+      tree_ino=0 tree_token=""
     fi
     add_item "$path" "$tree_size" "${tree_ino:-0}" "$tree_token" "$eligibility" "$tree_reason"
-  done <&"$entries"
-  exec {entries}<&-
-  if [[ "$category" == trash ]] && ! wait "$enumerator"; then
-    scan_reason=${scan_reason:-enumeration_failed}
-  fi
+  done < "$workdir/paths"
   if [[ -n "$scan_reason" ]] || ! boundary_is_current; then
     report_boundary_refusal "${scan_reason:-root_changed}"
     return 1
@@ -635,41 +652,94 @@ scan_reviewed() {
 }
 
 cache_scan_paths() {
-  local path count=0 top_count=0
+  local path group type bucket priority
   timeout -k 1 15 find "$CACHE_ROOT" -mindepth 1 -maxdepth 1 -print0 2>/dev/null |
     while IFS= read -r -d '' path; do
-      (( ++top_count <= MAX_REVIEWED_ITEMS )) || return 65
       if [[ ( "$path" == "$CACHE_ROOT/thumbnails" || "$path" == "$CACHE_ROOT/yay" ||
-              "$path" == "$CACHE_ROOT/mise" ) && -d "$path" && ! -L "$path" && -O "$path" ]]; then
+              "$path" == "$CACHE_ROOT/mise" || "$path" == "$CACHE_ROOT/mesa_shader_cache" ) &&
+             -d "$path" && ! -L "$path" && -O "$path" ]]; then
         boundary_is_current || return 1
         timeout -k 1 15 find "$path" -mindepth 1 -maxdepth 1 -print0 2>/dev/null || return 1
       else
         printf '%s\0' "$path"
       fi
-    done | while IFS= read -r -d '' path; do
-      (( ++count <= MAX_REVIEWED_ITEMS )) || return 65
-      printf '%s\0' "$path"
+    done | while IFS= read -r -d '' group; do
+      type=$(cache_group_type "${group#"$CACHE_ROOT"/}")
+      bucket=user
+      case "${group#"$CACHE_ROOT"/}" in yay/*|yay) bucket=yay ;; mise/*|mise) bucket=mise ;; esac
+      [[ "$scope" == all || "$scope" == "$bucket" ]] || continue
+      # Put supported groups before inspection-only directories. Within a
+      # priority, names sort consistently across pages.
+      case "$type" in
+        thumbnails|fontconfig|yay|mise) priority=0 ;;
+        mesa) priority=1 ;;
+        *) priority=2 ;;
+      esac
+      if [[ "$type" == thumbnails || "$type" == fontconfig || "$type" == mise || "$type" == mesa ]] &&
+         [[ -d "$group" && ! -L "$group" && -O "$group" ]] &&
+         large_cache_group "$group" "$type"; then
+        timeout -k 1 8 find "$group" -mindepth 1 -maxdepth 1 -printf "$priority%p\0" || return 1
+      else
+        printf '%s%s\0' "$priority" "$group"
+      fi
     done
+}
+
+discovered_size() {
+  local report bytes
+  report=$(timeout -k 1 4 du -sbx -- "$1" 2>/dev/null) || return 1
+  bytes=${report%%$'\t'*}
+  [[ "$bytes" =~ ^(0|[1-9][0-9]{0,14})$ ]] || return 1
+  printf '%s' "$bytes"
+}
+
+large_cache_group() {
+  local bytes count limit=256
+  # Bound logical input as well as per-record verification work. PNG decoding
+  # and Mise metadata inspection can cost far more than the on-disk size.
+  case "$2:${1##*/}" in
+    thumbnails:large) limit=96 ;;
+    thumbnails:x-large) limit=32 ;;
+    thumbnails:xx-large|mise:*) limit=10 ;;
+  esac
+  bytes=$(discovered_size "$1") || return 0
+  (( bytes > 16 * 1024 * 1024 )) && return 0
+  count=$(timeout -k 1 4 find "$1" -printf '.\n' | head -n "$((limit + 1))" | wc -l) || return 0
+  (( count > limit ))
 }
 
 cache_group_type() {
   case "$1" in
     yay/*) if [[ "$1" =~ $YAY_PACKAGE_DIR ]]; then printf yay; fi ;;
+    mesa_shader_cache/*) if [[ "$1" =~ ^mesa_shader_cache/[0-9a-f]{2}$ ]]; then printf mesa; fi ;;
     *) printf '%s' "${CACHE_GROUPS[$1]-}" ;;
+  esac
+}
+
+cache_leaf_type() {
+  local name=$1 dir=${1%/*}
+  [[ "$name" != "$dir" && "${name##*/}" != . && "${name##*/}" != .. ]] || return 0
+  case "$dir" in
+    thumbnails/normal|thumbnails/large|thumbnails/x-large|thumbnails/xx-large) printf thumbnails ;;
+    fontconfig) printf fontconfig ;;
+    mise/node|mise/python) printf mise ;;
+    mesa_shader_cache/*) if [[ "$dir" =~ ^mesa_shader_cache/[0-9a-f]{2}$ ]]; then printf mesa; fi ;;
   esac
 }
 
 cache_policy() {
   cache_type=$(cache_group_type "$1")
+  if [[ -z "$cache_type" ]]; then cache_type=$(cache_leaf_type "$1"); fi
   case "$1" in
     omarchy|quickshell) cache_reason=protected_cache ;;
     thumbnails) cache_reason=thumbnail_unverified ;;
     thumbnails/*) cache_reason=thumbnail_layout_unsupported
       [[ -z "$cache_type" ]] || cache_reason=thumbnail_unverified ;;
-    fontconfig) cache_reason=fontconfig_unverified ;;
+    fontconfig|fontconfig/*) cache_reason=fontconfig_unverified ;;
     yay/*) cache_reason=yay_no_candidates ;;
-    mise/node|mise/python) cache_reason=mise_no_candidates ;;
+    mise/node|mise/python|mise/node/*|mise/python/*) cache_reason=mise_no_candidates ;;
     mise|mise/*) cache_reason=mise_layout_unsupported ;;
+    mesa_shader_cache|mesa_shader_cache/*) cache_reason=mesa_unverified ;;
     *) cache_reason=unknown_cache ;;
   esac
 }
@@ -766,7 +836,7 @@ mise_access_times_supported() {
 
 review_cache_group() {
   local candidate=$1 type=$2 records=$3 path size atime selected=0 digest directory_modes kind owner permissions depth=
-  local yay_evidence_digest=""
+  local yay_evidence_digest="" container=$1 leaf=""
   cache_count=0 cache_excluded=null
   tree_reason=unsupported_cache_location
   cache_environment_supported || return 1
@@ -776,7 +846,12 @@ review_cache_group() {
     return 1
   fi
   tree_reason=unsafe_cache_group
-  directory_modes=$(stat --printf='%F:%u:%a\n' -- "$CACHE_ROOT" "$CATEGORY_ROOT" "$candidate" 2>/dev/null) ||
+  leaf=$(cache_leaf_type "${candidate#"$CACHE_ROOT"/}")
+  if [[ -n "$leaf" ]]; then
+    [[ -f "$candidate" && ! -L "$candidate" ]] || return 1
+    container=${candidate%/*}
+  fi
+  directory_modes=$(stat --printf='%F:%u:%a\n' -- "$CACHE_ROOT" "$CATEGORY_ROOT" "$container" 2>/dev/null) ||
     return 1
   while IFS=: read -r kind owner permissions; do
     [[ "$kind" == directory && "$owner" == "$EUID" && "$permissions" =~ ^[0-7]{3,4}$ ]] || return 1
@@ -792,21 +867,25 @@ review_cache_group() {
       yay_git_snapshot=$(yay_git_records "$candidate") || return 1
       depth=direct
       ;;
-    mise) depth=direct ;;
+    mise|mesa) depth=direct ;;
   esac
   review_tree "$candidate" "$type" "$records" "$depth" || return 1
+  if [[ -n "$leaf" ]]; then
+    printf '%s\0' "$container" | stat_records >> "$records" || return 1
+  fi
   if ! boundary_is_current; then
     tree_reason=root_changed
     return 1
   fi
-  if ! timeout -k 1 15 /usr/bin/python3 -I "$CACHE_FORMAT" "$type" "$candidate" \
+  if ! timeout -k 1 15 /usr/bin/python3 -I "$CACHE_FORMAT" "$type" "$container" \
        "$workdir" < "$records" > "$workdir/approved" 2>/dev/null; then
     tree_reason=unverifiable_tree
     if [[ "$type" == yay || "$type" == mise ]]; then tree_reason=developer_check_unavailable; fi
     return 1
   fi
   while IFS= read -r -d '' path && IFS= read -r -d '' size; do
-    if [[ "${path%/*}" != "$candidate" || ! "$size" =~ ^(0|[1-9][0-9]{0,14})$ ]]; then
+    if [[ "${path%/*}" != "$container" || ( -n "$leaf" && "$path" != "$candidate" ) ||
+          ! "$size" =~ ^(0|[1-9][0-9]{0,14})$ ]]; then
       tree_reason=unverifiable_tree
       return 1
     fi
@@ -841,7 +920,6 @@ scan_cache_item() {
   local tree_reason tree_size tree_ino tree_token estimate
   local -A manifest_dirs=() approved=()
   cache_policy "${path#"$CACHE_ROOT"/}"
-  [[ "$cache_reason" != protected_cache ]] || return 0
   if [[ "${path%/*}" != "$CATEGORY_ROOT" ]]; then
     local CATEGORY_ROOT=${path%/*}
     local BOUNDARY_PATHS BOUNDARY_RECORDS BOUNDARY_REASON HOME_DEVICE MOUNT_SNAPSHOT
@@ -870,6 +948,7 @@ scan_cache_item() {
     estimate=$cache_excluded
   else
     estimate=$(inspect_size "$path") || estimate=null
+    if [[ "$estimate" == null ]]; then estimate=$(discovered_size "$path") || estimate=null; fi
   fi
   boundary_is_current || estimate=null
   add_item "$path" "$estimate" 0 "" inspect-only "$cache_reason" "$cache_type"
@@ -1079,7 +1158,8 @@ validate_review_request() {
 
     name=${path#"$CATEGORY_ROOT"/}
     if [[ "$name" == */* ]]; then
-      [[ "$category" == cache && -n "$(cache_group_type "$name")" ]] || return 2
+      [[ "$category" == cache &&
+         ( -n "$(cache_group_type "$name")" || -n "$(cache_leaf_type "$name")" ) ]] || return 2
     fi
     case "$name" in
       .|..)
@@ -1270,12 +1350,24 @@ fi
 mode=$1
 category=$2
 shift 2
+page=0
+scope=all
 
 case "$mode:$category" in
   scan:trash|scan:cache|scan:pacman|scan:journal|clean:trash|clean:cache|clean:pacman|clean:journal)
     request_id=""
     if [[ "${2:-}" =~ ^[a-zA-Z0-9_-]{1,48}$ ]]; then
       request_id=$2
+    fi
+    if [[ "$mode:$category" == scan:cache ]] && (( $# == 4 )) &&
+       [[ "$4" == user || "$4" == yay || "$4" == mise ]]; then
+      scope=$4
+      set -- "$1" "$2" "$3"
+    fi
+    if [[ "$mode" == scan && ( "$category" == trash || "$category" == cache ) ]] &&
+       (( $# == 3 )) && [[ "$3" =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
+      page=$3
+      set -- "$1" "$2"
     fi
     if [[ "${1:-}" != v1 || -z "$request_id" ]] ||
        { [[ "$mode" == scan || "$category" == pacman || "$category" == journal ]] && (( $# != 2 )); }; then

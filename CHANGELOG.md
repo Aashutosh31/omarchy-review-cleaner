@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.1
+
+- Browse Trash and cache inventories in bounded pages and choose individual
+  entries or the eligible entries on the current page. Large supported cache
+  groups can be reviewed file by file.
+- Separate discovered storage, verified cleanup candidates, protected sizes
+  and unavailable estimates. Show Pacman preview or cache usage and visible
+  Journal usage separately from reviewed cleanup estimates.
+- Support verified Mesa multi-file shader cache blobs. Keep the index, marker,
+  unknown formats and unrelated application data.
+
 ## 2.0.0
 
 - Added a six-category dashboard with scan freshness, an explicit review step,

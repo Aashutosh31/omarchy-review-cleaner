@@ -1,4 +1,11 @@
-# Review Cleaner v2.0.0
+# Review Cleaner v2.0.1
+
+This hotfix makes large Trash and supported cache inventories reviewable in
+pages, separates discovered and reviewed storage estimates, and adds verified
+Mesa multi-file shader cache cleanup. The optional `2.0.0-1` Pacman helper
+is unchanged. See the [changelog](CHANGELOG.md) for details.
+
+## v2.0.0
 
 Review Cleaner now opens a six-category dashboard with estimates, a separate
 review step, and offline explanations of what each cleanup can remove.

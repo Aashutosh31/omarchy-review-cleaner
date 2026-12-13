@@ -2,14 +2,14 @@
 
 var destinations = [
   { key: "pacman", category: "pacman", label: "Pacman Cache", subtitle: "Downloaded package archives", icon: "󰏗" },
-  { key: "cache", category: "cache", label: "User Cache", subtitle: "Thumbnails and font indexes", icon: "󰉋" },
+  { key: "cache", category: "cache", label: "User Cache", subtitle: "Thumbnails, font indexes and shaders", icon: "󰉋" },
   { key: "yay", category: "cache", label: "Yay Cache", subtitle: "Package archives and rotated logs", icon: "󰆧" },
   { key: "mise", category: "cache", label: "Mise Cache", subtitle: "Stale development metadata", icon: "󰅩" },
   { key: "trash", category: "trash", label: "Trash", subtitle: "Previously deleted files", icon: "󰆴" },
   { key: "journal", category: "journal", label: "System Journal", subtitle: "Archived system logs", icon: "󰈙" }
 ]
 
-var scanOrder = ["cache", "trash", "pacman", "journal"]
+var scanOrder = ["trash", "cache", "pacman", "journal"]
 var estimateKeys = ["cache", "yay", "mise", "trash"]
 
 function destination(key) {
@@ -47,6 +47,29 @@ function estimate(key, results) {
   return result ? eligibleBytes(itemsFor(key, result)) : null
 }
 
+function validBytes(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+function storage(results) {
+  var discovered = 0, known = 0, protectedBytes = 0, protectedKnown = false, unavailable = false
+  var categories = ["trash", "cache"]
+  categories.forEach(function(key) {
+    var scan = results[key]
+    if (!scan || scan.discovered === null) unavailable = true
+    else { discovered += scan.discovered; known++ }
+    if (!scan) return
+    if (scan.unlisted) unavailable = true
+    scan.items.forEach(function(item) {
+      var kept = item.eligibility === "eligible" ? item.excluded : item.size
+      if (kept !== null) { protectedBytes += kept; protectedKnown = true }
+      else if (item.eligibility !== "eligible") unavailable = true
+    })
+  })
+  return { discovered: known === 2 ? discovered : null,
+    protectedBytes: protectedKnown ? protectedBytes : null, unavailable: unavailable }
+}
+
 function bytes(value) {
   if (value === null) return "Unavailable"
   if (value < 1024) return Math.round(value) + " B"
@@ -68,8 +91,10 @@ function itemTitle(item, cache) {
     return { normal: "Normal thumbnails", large: "Large thumbnails",
       "x-large": "Extra-large thumbnails", "xx-large": "Largest thumbnails" }[name] || name
   }
-  if (item.cacheType === "fontconfig") return "Fontconfig"
-  if (item.cacheType === "mise") return name === "node" ? "Node.js version lists" : "Python version lists"
+  if (item.cacheType === "fontconfig" && name === "fontconfig") return "Fontconfig"
+  if (item.cacheType === "mise" && (name === "node" || name === "python"))
+    return name === "node" ? "Node.js version lists" : "Python version lists"
+  if (item.cacheType === "mesa" && /^[0-9a-f]{2}$/.test(name)) return "Mesa shaders · " + name
   return name
 }
 

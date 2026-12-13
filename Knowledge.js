@@ -76,6 +76,18 @@ var topics = {
     paths: "~/.cache/fontconfig/<hash>-le64.cache-12; direct files only.",
     execution: "Checks the little-endian 64-bit v12 header and the directory name hash, then rechecks the selected files before unlinking."
   },
+  mesa: {
+    label: "Mesa Shader Cache", mode: "snapshot",
+    contents: "Compiled graphics shaders that Mesa can rebuild.",
+    purpose: "Cached shaders reduce compilation work when applications start.",
+    eligibility: "Only verified version-1 multi-file cache blobs in standard hexadecimal buckets qualify.",
+    consequence: "Games or graphics applications may stutter while shaders rebuild.",
+    protected: "The cache index, marker, alternate cache layouts and unrecognized files.",
+    recovery: "Mesa rebuilds the entries as applications use the shaders again.",
+    approach: "Close graphics applications before reviewing and cleaning this cache.",
+    paths: "~/.cache/mesa_shader_cache/<two hex digits>/<62 hex digits>.",
+    execution: "Checks the observed Mesa header and payload checksum before reviewing each file."
+  },
   yayArchives: {
     label: "Yay Package Archives", mode: "snapshot",
     contents: "Packages Yay already built and can install again.",
@@ -173,7 +185,7 @@ function topic(key, baseMetadata) {
 
 function cacheTopicKeys(type) {
   if (type === "yay") return ["yayArchives", "yayLogs"]
-  if (type === "thumbnails" || type === "fontconfig" || type === "mise") return [type]
+  if (type === "thumbnails" || type === "fontconfig" || type === "mise" || type === "mesa") return [type]
   return ["unknown"]
 }
 
@@ -212,6 +224,7 @@ var reasons = {
   tool_unavailable: "Journal cleanup or PolicyKit is unavailable.",
   unknown_cache: "Unknown cache or application data is kept.",
   protected_cache: "Omarchy and Quickshell data is protected.",
+  mesa_unverified: "This is not a verified, supported Mesa shader cache entry.",
   thumbnail_layout_unsupported: "This thumbnail layout is not supported.",
   thumbnail_unverified: "No supported thumbnail files could be verified.",
   fontconfig_unverified: "No supported Fontconfig cache files could be verified.",

@@ -25,10 +25,13 @@ BarWidget {
   readonly property var destination: Dashboard.destination(destinationKey)
   readonly property string categoryKey: destination ? destination.category : ""
   readonly property bool policyTab: categoryKey === "pacman" || categoryKey === "journal"
+  readonly property string cacheScope: destinationKey === "cache" ? "user"
+    : destinationKey === "yay" || destinationKey === "mise" ? destinationKey : "all"
   property var scans: ({})
   property var scanErrors: ({})
   property bool overviewScan: false
   property string scanCategory: ""
+  property string scanScope: "all"
   readonly property bool scanning: scanCategory !== ""
   property int viewGeneration: 0
   property int scanGeneration: 0
@@ -80,6 +83,7 @@ BarWidget {
   readonly property real overviewBytes: overviewSegments.reduce(function(sum, segment) {
     return sum + segment.size
   }, 0)
+  readonly property var overviewStorage: Dashboard.storage(scans)
   readonly property string freshness: {
     if (scanning) return ""
     if (destination) return currentScan ? scanAgeText(currentScan.scannedAt) : ""
@@ -123,6 +127,7 @@ BarWidget {
     cleanupResult = null
     selectedPaths = []
     overviewScan = true
+    if (scans.cache && scans.cache.scope !== "all") invalidate("cache")
     maybeScan()
     Qt.callLater(dashboard.forceActiveFocus)
   }
@@ -150,20 +155,39 @@ BarWidget {
     if (!popupOpen || scanning || scanProcess.running || cleaning || cleanProcess.running) return
     var category = categoryKey
     if (!category && overviewScan) {
-      category = Dashboard.scanOrder.find(function(key) { return !root.scans[key] && !root.scanErrors[key] })
+      category = Dashboard.scanOrder.find(function(key) {
+        return !root.scanErrors[key] && (!root.scans[key]
+          || (key === "cache" && root.scans.cache.scope !== "all"))
+      })
     }
+    if (category === "cache" && scans.cache && scans.cache.scope !== cacheScope
+        && (scans.cache.hasMore || scans.cache.scope !== "all")) invalidate("cache")
     if (category && !scans[category] && !scanErrors[category]) startScan(category)
   }
 
-  function startScan(category) {
+  function startScan(category, page) {
     if (scanning || scanProcess.running) return
     scanCategory = category
+    scanScope = category === "cache" ? cacheScope : "all"
     scanGeneration = viewGeneration
     scanRequestId = "scan-" + (++requestSerial)
-    scanProcess.command = ["/usr/bin/timeout", "-k", "2", "75", "/usr/bin/bash", "-p",
+    var command = ["/usr/bin/timeout", "-k", "2", "75", "/usr/bin/bash", "-p",
       backendPath, "scan", category, "v1", scanRequestId]
+    if (category === "trash" || category === "cache") command.push(String(page || 0))
+    if (scanScope !== "all") command.push(scanScope)
+    scanProcess.command = command
     scanLaunchTimeout.start()
     scanProcess.running = true
+  }
+
+  function changePage(offset) {
+    if (!currentScan || scanning || cleaning || confirmOpen) return
+    var page = currentScan.page + offset
+    if (page < 0 || (offset > 0 && !currentScan.hasMore)) return
+    selectedPaths = []
+    setScanError(categoryKey, "")
+    inspection.contentY = 0
+    startScan(categoryKey, page)
   }
 
   function refresh() {
@@ -215,7 +239,7 @@ BarWidget {
       items.push(Object.freeze({
         path: item.path, size: Number.isSafeInteger(item.size) && item.size >= 0 ? item.size : null,
         ino: item.ino, tree: item.tree, eligibility: item.eligibility, reason: item.reason_code,
-        cacheType: item.cache_type || ""
+        cacheType: item.cache_type || "", excluded: Dashboard.validBytes(item.excluded_size_bytes)
       }))
     }
     return {
@@ -223,6 +247,12 @@ BarWidget {
       policy_ready: parsed.policy_ready === true, reason_code: parsed.reason_code || "",
       visible_usage_bytes: policy ? parsed.visible_usage_bytes : null,
       candidate_count: policy ? parsed.candidate_count : 0,
+      previewBytes: Dashboard.validBytes(parsed.preview_bytes),
+      discovered: Dashboard.validBytes(parsed.discovered_bytes),
+      scope: scanScope,
+      page: Number.isSafeInteger(parsed.page) && parsed.page >= 0 ? parsed.page : 0,
+      hasMore: parsed.has_more === true,
+      unlisted: Number.isSafeInteger(parsed.unlisted_entries) && parsed.unlisted_entries > 0 ? parsed.unlisted_entries : 0,
       metadata: category === "cache" ? Dashboard.validMetadata(parsed.cache_registry) : {},
       scannedAt: Date.now()
     }
@@ -272,9 +302,10 @@ BarWidget {
   function summaryFor(key) {
     var category = Dashboard.destination(key).category
     if (!scans[category]) return scanErrors[category] ? "Unavailable" : "Not scanned"
-    if (key === "journal") return "Policy"
-    if (key === "pacman") return scans[category].candidate_count
-      ? scans[category].candidate_count + " preview" : "Policy"
+    if (key === "journal") return Dashboard.bytes(scans[category].visible_usage_bytes) + " visible"
+    if (key === "pacman") return scans[category].previewBytes !== null && scans[category].candidate_count
+      ? Dashboard.bytes(scans[category].previewBytes) + " preview"
+      : scans[category].visible_usage_bytes !== null ? Dashboard.bytes(scans[category].visible_usage_bytes) + " in archives" : "Policy"
     return Dashboard.bytes(Dashboard.estimate(key, scans))
   }
 
@@ -556,12 +587,14 @@ BarWidget {
         visible: !root.destination
         StorageSummary {
           width: parent.width
-          metrics: [{label: "Estimated cleanup candidates", value: root.overviewSegments.length
-            ? Dashboard.bytes(root.overviewBytes) : root.scanning ? "Scanning…" : "Unavailable"}]
+          metrics: [
+            {label: "Discovered · Trash & caches", value: Dashboard.bytes(root.overviewStorage.discovered)},
+            {label: "Eligible · current pages", value: root.overviewSegments.length ? Dashboard.bytes(root.overviewBytes) : "Unavailable"},
+            {label: "Protected · current pages", value: Dashboard.bytes(root.overviewStorage.protectedBytes)}
+          ]
           breakdown: root.overviewSegments
-          note: "Reviewed-file estimates · Pacman and Journal policies excluded"
-            + (root.overviewSegments.length > 0 && root.overviewSegments.length < Dashboard.estimateKeys.length
-              ? "\nSome estimates are not yet available." : "")
+          note: "Logical estimates; unreviewed pages are not counted as eligible. Pacman and Journal usage is shown separately."
+            + (root.overviewStorage.unavailable ? "\nSome estimates are unavailable." : "")
         }
         DashboardText { text: "Cleanup categories"; font.bold: true; font.pixelSize: Style.font.subtitle }
         Column {
@@ -597,12 +630,41 @@ BarWidget {
           width: parent.width
           metrics: root.policyTab ? [root.categoryKey === "journal"
             ? { label: "Visible journal usage", value: Dashboard.bytes(root.visibleUsage) }
-            : { label: "Advisory preview", value: root.currentScan ? root.currentScan.candidate_count + " entries" : "Unavailable" }]
-            : [{ label: "Eligible estimate", value: root.destination ? Dashboard.bytes(Dashboard.estimate(root.destinationKey, root.scans)) : "Unavailable" },
+            : { label: "Visible package archives", value: Dashboard.bytes(root.visibleUsage) }]
+            : [{ label: "Eligible · this page", value: root.destination ? Dashboard.bytes(Dashboard.estimate(root.destinationKey, root.scans)) : "Unavailable" },
                { label: "Selected estimate", value: Dashboard.bytes(root.selectedSize) }]
           note: root.policyTab ? (root.categoryKey === "journal" ? "50 MiB policy · no exact deletion list"
-            : "Keep three versions · the policy re-evaluates the cache")
+            : "Keep three versions · advisory preview: " + (root.currentScan && root.policyReason !== "unsupported_configuration"
+              ? root.currentScan.candidate_count + " entries · " + Dashboard.bytes(root.currentScan.previewBytes) : "Unavailable"))
             : "Logical byte estimates, not measured reclaimed space"
+        }
+        Row {
+          width: parent.width
+          spacing: Style.space(8)
+          visible: !root.policyTab && !!root.currentScan
+            && (root.currentScan.page > 0 || root.currentScan.hasMore)
+          Button { text: "Previous"; enabled: !root.scanning && root.currentScan && root.currentScan.page > 0
+            focusable: true; bordered: true; onClicked: root.changePage(-1) }
+          DashboardText { text: root.currentScan ? "Page " + (root.currentScan.page + 1) : "" }
+          Button { text: "Next"; enabled: !root.scanning && root.currentScan && root.currentScan.hasMore
+            focusable: true; bordered: true; onClicked: root.changePage(1) }
+        }
+        DashboardText {
+          width: parent.width
+          visible: !root.policyTab && !!root.currentScan && root.currentScan.unlisted > 0
+          text: root.currentScan ? root.currentScan.unlisted + (root.currentScan.unlisted === 1
+            ? " entry could not be displayed safely." : " entries could not be displayed safely.") : ""
+        }
+        Button {
+          text: "Select eligible on this page"
+          visible: !root.policyTab && !!root.currentScan
+            && root.currentItems.filter(function(item) { return item.eligibility === "eligible" }).length > 1
+          enabled: !root.scanning && !root.scanStale && !root.scanError
+          focusable: true
+          bordered: true
+          onClicked: root.selectedPaths = root.currentItems.filter(function(item) {
+            return item.eligibility === "eligible"
+          }).map(function(item) { return item.path })
         }
         DashboardText {
           width: parent.width
@@ -618,7 +680,7 @@ BarWidget {
           metadata: root.sharedCacheKnowledge
           keys: root.destinationKey === "yay" ? ["yayArchives", "yayLogs"]
             : root.destinationKey === "mise" ? ["mise", "miseTools"]
-            : root.destinationKey === "cache" ? ["cache", "thumbnails", "fontconfig", "unknown", "protected"]
+            : root.destinationKey === "cache" ? ["cache", "thumbnails", "fontconfig", "mesa", "unknown", "protected"]
             : [root.categoryKey || "unknown"]
           statusText: root.policyReason ? Knowledge.reason(root.policyReason) : ""
         }
@@ -657,7 +719,9 @@ BarWidget {
         CategoryRow {
           width: parent.width
           visible: !root.policyTab
-          heading: "Protected and inspect-only data"
+          heading: "Protected and inspect-only data (" + root.currentItems.filter(function(item) {
+            return item.eligibility !== "eligible"
+          }).length + ")"
           summary: root.categoryKey === "trash" ? "Blocked entries are left in Trash"
             : root.destinationKey === "mise" ? "Installed tools and unsupported cache data"
             : root.destinationKey === "yay" ? "Sources, local edits, and unverified output"
