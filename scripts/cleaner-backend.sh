@@ -136,7 +136,7 @@ if not isinstance(data, dict):
 print(json.dumps(data, separators=(",", ":"), allow_nan=False))
 ' < "$CACHE_KNOWLEDGE_FILE" 2>/dev/null) || knowledge=""
     fi
-    printf ',"cache_registry":%s' "${knowledge:-"{}"}"
+    printf ',"cache_registry":%s,"cache_usage":%s' "${knowledge:-"{}"}" "${cache_usage:-null}"
   fi
   printf '}\n'
 }
@@ -531,18 +531,18 @@ scan_pacman() {
     return
   fi
   if (( $(stat -c %s "$workdir/records") > limit )); then
-    emit_policy_scan false preview_unverifiable
+    emit_policy_scan false preview_unverifiable "$usage"
     return
   fi
   {
     if ! IFS= read -r -d '' header || [[ "$header" != ready ]]; then
-      emit_policy_scan false preview_unverifiable
+      emit_policy_scan false preview_unverifiable "$usage"
       return
   fi
     while IFS= read -r -d '' path; do
       if [[ "$path" != /var/cache/pacman/pkg/* || "${path#/var/cache/pacman/pkg/}" == */* ]]; then
         ITEMS_JSON=""
-        emit_policy_scan false preview_unverifiable
+        emit_policy_scan false preview_unverifiable "$usage"
         return
       fi
       count=$((count + 1))
@@ -555,7 +555,7 @@ scan_pacman() {
   } < "$workdir/records"
   if [[ -n "$path" ]]; then
     ITEMS_JSON=""
-    emit_policy_scan false preview_unverifiable
+    emit_policy_scan false preview_unverifiable "$usage"
     return
   fi
   reason=no_candidates
@@ -584,12 +584,14 @@ scan_reviewed() {
   local BOUNDARY_PATHS BOUNDARY_RECORDS BOUNDARY_REASON HOME_DEVICE MOUNT_SNAPSHOT
   local path metadata scan_reason="" count=0 root_state=available
   local has_more=false discovered=null unlisted=0 first=$((page * SCAN_PAGE_SIZE))
+  local cache_usage=null
   local tree_reason tree_size tree_ino tree_token eligibility
   local -A manifest_dirs
   if ! capture_boundary; then
     if [[ "$BOUNDARY_REASON" == unsafe_root ]] && category_is_absent; then
       root_state=absent
       discovered=0
+      if [[ "$category" == cache ]]; then cache_usage='{"cache":0,"yay":0,"mise":0}'; fi
       emit_result "$category" 0 ""
       return 0
     fi
@@ -617,7 +619,11 @@ scan_reviewed() {
     return 1
   fi
   # Advisory accounting only. This never establishes deletion eligibility.
-  discovered=$(discovered_size "$CATEGORY_ROOT") || discovered=null
+  if [[ "$category" == trash ]]; then
+    discovered=$(discovered_size "$CATEGORY_ROOT") || discovered=null
+  elif [[ "$scope" == all || "$scope" == user ]]; then
+    cache_usage=$(discover_cache_usage) || cache_usage=null
+  fi
   while IFS= read -r -d '' path; do
     if [[ "$category" == cache ]]; then path=${path:1}; fi
     count=$((count + 1))
@@ -696,6 +702,25 @@ discovered_size() {
   bytes=${report%%$'\t'*}
   [[ "$bytes" =~ ^(0|[1-9][0-9]{0,14})$ ]] || return 1
   printf '%s' "$bytes"
+}
+
+discover_cache_usage() {
+  local line path size total= yay=0 mise=0
+  # Measure the tree once. Subtract the two immediate child totals from the
+  # root total so hard links counted once by du stay counted once in the sum.
+  timeout -k 1 5 du -abx -0 --max-depth=1 -- "$CACHE_ROOT" > "$workdir/approved" 2>/dev/null || return 1
+  while IFS= read -r -d '' line; do
+    size=${line%%$'\t'*}
+    path=${line#*$'\t'}
+    [[ "$size" =~ ^(0|[1-9][0-9]{0,14})$ && "$line" != "$path" ]] || return 1
+    case "$path" in
+      "$CACHE_ROOT") total=$size ;;
+      "$CACHE_ROOT/yay") yay=$size ;;
+      "$CACHE_ROOT/mise") mise=$size ;;
+    esac
+  done < "$workdir/approved"
+  [[ -n "$total" ]] && (( yay + mise <= total )) || return 1
+  printf '{"cache":%d,"yay":%d,"mise":%d}' "$((total - yay - mise))" "$yay" "$mise"
 }
 
 large_cache_group() {

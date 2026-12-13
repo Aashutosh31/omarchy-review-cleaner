@@ -12,10 +12,11 @@ User Cache offers selectable groups of verified, regenerable files.
 - An overview with **Pacman Cache**, **User Cache**, **Yay Cache**, **Mise Cache**,
   **Trash**, and **System Journal**. The first scan runs as you open the card;
   drill into a category to review it on its own.
-- The overview reports discovered logical storage separately from eligible and
-  protected estimates on the currently reviewed pages. Unavailable estimates
-  and pages not yet reviewed are not treated as zero. Pacman and Journal display
-  advisory preview or visible usage separately; neither is guaranteed savings.
+- The overview adds discovered usage across all six categories. User Cache
+  excludes the Yay and Mise trees counted in their own rows. Each row separates
+  usage from verified eligibility on the current page or the native policy.
+  The headline shows a partial sum when some totals are unavailable. Usage is
+  an estimate, not promised savings.
 - The dashboard shows when the listing was last scanned. Refresh before
   confirming a scan more than five minutes old.
 - Trash shows estimated logical payload sizes and allows a second review

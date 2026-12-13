@@ -1,6 +1,7 @@
 import QtQuick
 import qs.Commons
 import qs.Commons as Commons
+import "Dashboard.js" as Dashboard
 
 Rectangle {
   id: summary
@@ -67,7 +68,7 @@ Rectangle {
         model: summary.breakdown.filter(function(segment) { return segment.size > 0 })
         DashboardText {
           required property var modelData
-          text: "● " + modelData.label
+          text: "● " + modelData.label + " " + Dashboard.bytes(modelData.size)
           color: modelData.color
           font.pixelSize: Style.font.caption
         }

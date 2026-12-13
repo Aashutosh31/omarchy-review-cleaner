@@ -10,7 +10,6 @@ var destinations = [
 ]
 
 var scanOrder = ["trash", "cache", "pacman", "journal", "yay", "mise"]
-var estimateKeys = ["cache", "yay", "mise", "trash"]
 
 function destination(key) {
   return destinations.find(function(entry) { return entry.key === key })
@@ -38,26 +37,30 @@ function validBytes(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null
 }
 
-function storage(results) {
-  var discovered = 0, known = 0, protectedBytes = 0, protectedKnown = false, unavailable = false
-  var categories = estimateKeys
-  categories.forEach(function(key) {
-    var scan = results[key]
-    if (!scan) unavailable = true
-    if (key === "trash" || key === "cache") {
-      if (!scan || scan.discovered === null) unavailable = true
-      else { discovered += scan.discovered; known++ }
+function discovered(key, results) {
+  if (key === "cache" || key === "yay" || key === "mise") {
+    var usage = results.cache && results.cache.cacheUsage
+    return usage ? validBytes(usage[key]) : null
+  }
+  var result = results[key]
+  if (!result) return null
+  return key === "trash" ? result.discovered : result.visible_usage_bytes
+}
+
+function pageStorage(result) {
+  var protectedBytes = 0
+  var unavailable = false
+  result.items.forEach(function(item) {
+    if (item.eligibility === "eligible") {
+      if (item.excluded !== null) protectedBytes += item.excluded
+    } else if (item.eligibility === "blocked" || item.size === null) {
+      unavailable = true
+    } else {
+      protectedBytes += item.size
     }
-    if (!scan) return
-    if (scan.unlisted) unavailable = true
-    scan.items.forEach(function(item) {
-      var kept = item.eligibility === "eligible" ? item.excluded : item.size
-      if (kept !== null) { protectedBytes += kept; protectedKnown = true }
-      else if (item.eligibility !== "eligible") unavailable = true
-    })
   })
-  return { discovered: known === 2 ? discovered : null,
-    protectedBytes: protectedKnown ? protectedBytes : null, unavailable: unavailable }
+  return { eligible: eligibleBytes(result.items), protectedBytes: protectedBytes,
+    unreviewed: result.page > 0 || result.hasMore || result.unlisted > 0, unavailable: unavailable }
 }
 
 function bytes(value) {

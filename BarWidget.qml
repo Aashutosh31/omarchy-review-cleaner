@@ -81,16 +81,15 @@ BarWidget {
   property string confirmError: ""
   property var cleanupResult: null
   property bool showProtected: false
-  readonly property var overviewSegments: Dashboard.estimateKeys.map(function(key, index) {
-    var size = Dashboard.estimate(key, root.freshScans)
-    return { label: Dashboard.destination(key).label, size: size,
-      color: [Commons.Color.accent, Commons.Color.warning,
-        Qt.tint(Commons.Color.accent, Util.alpha(Commons.Color.popups.text, 0.45)), Commons.Color.popups.text][index] }
+  readonly property var overviewSegments: Dashboard.destinations.map(function(entry, index) {
+    return { label: entry.label, size: Dashboard.discovered(entry.key, root.freshScans),
+      color: [Commons.Color.accent, Commons.Color.warning, Commons.Color.urgent,
+        Qt.tint(Commons.Color.accent, Util.alpha(Commons.Color.popups.text, 0.45)),
+        Commons.Color.popups.text, Util.alpha(Commons.Color.popups.text, 0.58)][index] }
   }).filter(function(segment) { return segment.size !== null })
   readonly property real overviewBytes: overviewSegments.reduce(function(sum, segment) {
     return sum + segment.size
   }, 0)
-  readonly property var overviewStorage: Dashboard.storage(freshScans)
   readonly property string freshness: {
     if (destination) return currentScan ? scanAgeText(currentScan.scannedAt)
       : scanStale ? "Scan expired · refreshing" : ""
@@ -258,6 +257,7 @@ BarWidget {
       candidate_count: policy ? parsed.candidate_count : 0,
       previewBytes: Dashboard.validBytes(parsed.preview_bytes),
       discovered: Dashboard.validBytes(parsed.discovered_bytes),
+      cacheUsage: parsed.cache_usage || null,
       page: Number.isSafeInteger(parsed.page) && parsed.page >= 0 ? parsed.page : 0,
       hasMore: parsed.has_more === true,
       unlisted: Number.isSafeInteger(parsed.unlisted_entries) && parsed.unlisted_entries > 0 ? parsed.unlisted_entries : 0,
@@ -304,13 +304,34 @@ BarWidget {
   }
 
   function summaryFor(key) {
+    var discovered = Dashboard.discovered(key, freshScans)
+    if (discovered !== null) return Dashboard.bytes(discovered)
     var result = freshScans[key]
     if (!result) return scanErrors[key] ? "Unavailable" : scanCategory === key ? "Scanning…" : "Pending"
-    if (key === "journal") return Dashboard.bytes(result.visible_usage_bytes) + " visible"
-    if (key === "pacman") return result.previewBytes !== null && result.candidate_count
-      ? Dashboard.bytes(result.previewBytes) + " preview"
-      : result.visible_usage_bytes !== null ? Dashboard.bytes(result.visible_usage_bytes) + " in archives" : "Policy"
-    return Dashboard.bytes(Dashboard.estimate(key, freshScans))
+    return "Unavailable"
+  }
+
+  function statusFor(key) {
+    var entry = Dashboard.destination(key)
+    if (!entry) return ""
+    var result = freshScans[key]
+    if (!result) return entry.subtitle
+    if (key === "journal") return result.policy_ready
+      ? "50 MiB archive policy · active logs kept" : "Journal cleanup unavailable"
+    if (key === "pacman") {
+      if (result.reason_code === "no_candidates") return "No older archives qualify · archives kept"
+      if (result.candidate_count > 0) {
+        var amount = result.previewBytes === null ? result.candidate_count + " entries"
+          : Dashboard.bytes(result.previewBytes)
+        return amount + " in policy preview" + (result.policy_ready ? "" : " · preview only")
+      }
+      return "Policy preview unavailable"
+    }
+    var page = Dashboard.pageStorage(result)
+    return Dashboard.bytes(page.eligible) + (page.unreviewed ? " verified on this page · other entries unreviewed"
+      : " verified eligible")
+      + (page.protectedBytes > 0 ? " · " + Dashboard.bytes(page.protectedBytes) + " protected" : "")
+      + (page.unavailable ? " · some estimates unavailable" : "")
   }
 
   function openConfirmation() {
@@ -597,14 +618,13 @@ BarWidget {
         visible: !root.destination
         StorageSummary {
           width: parent.width
-          metrics: [
-            {label: "Discovered · Trash & caches", value: Dashboard.bytes(root.overviewStorage.discovered)},
-            {label: "Eligible · current pages", value: root.overviewSegments.length ? Dashboard.bytes(root.overviewBytes) : "Unavailable"},
-            {label: "Protected · current pages", value: Dashboard.bytes(root.overviewStorage.protectedBytes)}
-          ]
+          metrics: [{
+            label: root.overviewSegments.length === Dashboard.destinations.length ? "Total discovered storage" : "Discovered so far",
+            value: root.overviewSegments.length ? Dashboard.bytes(root.overviewBytes) : "Unavailable"
+          }]
           breakdown: root.overviewSegments
-          note: "Logical estimates; unreviewed pages are not counted as eligible. Pacman and Journal usage is shown separately."
-            + (root.overviewStorage.unavailable ? "\nSome estimates are unavailable." : "")
+          note: root.overviewSegments.length === Dashboard.destinations.length
+            ? "Usage, not space you can reclaim." : "Includes only categories with available totals."
         }
         DashboardText { text: "Cleanup categories"; font.bold: true; font.pixelSize: Style.font.subtitle }
         Column {
@@ -616,7 +636,7 @@ BarWidget {
               objectName: "destination-" + modelData.key
               width: parent.width
               heading: modelData.label
-              summary: modelData.subtitle
+              summary: root.statusFor(modelData.key)
               symbol: modelData.icon
               value: root.summaryFor(modelData.key)
               loading: root.categoryPending(modelData.key)
@@ -643,12 +663,21 @@ BarWidget {
           metrics: root.policyTab ? [root.categoryKey === "journal"
             ? { label: "Visible journal usage", value: Dashboard.bytes(root.visibleUsage) }
             : { label: "Visible package archives", value: Dashboard.bytes(root.visibleUsage) }]
-            : [{ label: "Eligible · this page", value: root.destination ? Dashboard.bytes(Dashboard.estimate(root.destinationKey, root.freshScans)) : "Unavailable" },
+            : [{ label: "Discovered in category", value: Dashboard.bytes(Dashboard.discovered(root.destinationKey, root.freshScans)) },
+               { label: "Eligible · this page", value: root.destination ? Dashboard.bytes(Dashboard.estimate(root.destinationKey, root.freshScans)) : "Unavailable" },
                { label: "Selected estimate", value: Dashboard.bytes(root.selectedSize) }]
           note: root.policyTab ? (root.categoryKey === "journal" ? "50 MiB policy · no exact deletion list"
             : "Keep three versions · advisory preview: " + (root.currentScan && root.policyReason !== "unsupported_configuration"
               ? root.currentScan.candidate_count + " entries · " + Dashboard.bytes(root.currentScan.previewBytes) : "Unavailable"))
-            : "Logical byte estimates, not measured reclaimed space"
+            : root.currentScan ? root.statusFor(root.destinationKey) : ""
+        }
+        DashboardText {
+          width: parent.width
+          visible: root.categoryKey === "pacman" && !!root.currentScan && root.currentScan.previewBytes !== null &&
+            root.visibleUsage !== null && root.visibleUsage >= root.currentScan.previewBytes
+          text: visible ? Dashboard.bytes(root.visibleUsage - root.currentScan.previewBytes)
+            + " kept under the current policy preview." : ""
+          subdued: true
         }
         Row {
           width: parent.width

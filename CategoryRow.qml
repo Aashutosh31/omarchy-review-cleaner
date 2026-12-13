@@ -37,6 +37,7 @@ Button {
     }
 
     Column {
+      id: labels
       anchors.verticalCenter: parent.verticalCenter
       width: Math.max(0, parent.width - Style.space(34) - valueText.width - chevron.width - parent.spacing * 3)
       spacing: Style.space(2)
@@ -59,9 +60,9 @@ Button {
 
     DashboardText {
       id: valueText
-      anchors.verticalCenter: parent.verticalCenter
+      anchors.top: labels.top
       text: row.value
-      subdued: true
+      font.bold: true
     }
     DashboardText {
       id: chevron
