@@ -5,9 +5,9 @@
 - Show pending scans per category and reuse completed results during navigation.
 - Support a Btrfs subvolume at the standard Pacman cache root with the revised
   optional helper. Nested mounts and custom paths remain unsupported.
-- Browse Trash and cache inventories in bounded pages and choose individual
-  entries or the eligible entries on the current page. Large supported cache
-  groups can be reviewed file by file.
+- Browse Trash and cache inventories in continuous lists. Select individual
+  entries, entire eligible cache groups, or all eligible entries in a category.
+  A single confirmation runs large selections in bounded batches.
 - Separate discovered storage, verified cleanup candidates, protected sizes
   and unavailable estimates. Show Pacman preview or cache usage and visible
   Journal usage separately from reviewed cleanup estimates.

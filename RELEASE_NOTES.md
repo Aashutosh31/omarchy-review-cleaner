@@ -1,7 +1,7 @@
 # Review Cleaner v2.0.1
 
 This hotfix makes large Trash and supported cache inventories reviewable in
-pages, separates discovered and reviewed storage estimates, and adds verified
+continuous lists, separates discovered and reviewed storage estimates, and adds verified
 Mesa multi-file shader cache cleanup. Completed category scans stay available
 while other scans finish. The revised optional Pacman helper supports the
 standard Btrfs package-cache subvolume. See the [changelog](CHANGELOG.md).

@@ -14,7 +14,7 @@ User Cache offers selectable groups of verified, regenerable files.
   drill into a category to review it on its own.
 - The overview adds discovered usage across all six categories. User Cache
   excludes the Yay and Mise trees counted in their own rows. Each row separates
-  usage from verified eligibility on the current page or the native policy.
+  usage from verified eligibility so far or the native policy.
   The headline shows a partial sum when some totals are unavailable. Usage is
   an estimate, not promised savings.
 - The dashboard shows when the listing was last scanned. Refresh before
@@ -79,10 +79,11 @@ reclaimed filesystem space. Zero usage and unavailable usage are distinct.
 
 ### Trash
 
-Lists the top-level entries in `~/.local/share/Trash/files` in name-ordered
-pages with recursive sizes for reviewed entries. Select entries individually
-or select the eligible entries on a page. Navigation clears the selection;
-refresh if external changes shift the listing. The size of a valid file is
+Lists the top-level entries in `~/.local/share/Trash/files` in a continuous
+list with recursive sizes for reviewed entries. Scroll to discover more,
+select entries individually, or use **Select All Eligible** to finish checking
+the category before selecting. Scrolling keeps your selection. Refresh if
+external changes shift the listing. The size of a valid file is
 not a reason to block it. Confirming removes only the explicitly
 selected entries whose
 full tree, root identities, and matching `~/.local/share/Trash/info/*.trashinfo`
@@ -92,10 +93,11 @@ the sidecar. Cleanup never uses the sidecar's `Path=` value as a target.
 
 ### User Cache
 
-Lists cache groups under `~/.cache`. Select the eligible groups you want,
-or open **Yay Cache** or **Mise Cache** from the overview to review those groups
-separately. Each selection removes only the files verified in
-that group's snapshot. The directory and unrecognized contents stay in place.
+Lists cache groups under `~/.cache`. Select an eligible group or expand it to
+inspect and select individual files. **Yay Cache** and **Mise Cache** provide
+the same controls for their own eligible data. One confirmation reviews the
+exact selection, which is cleaned in bounded batches. Changed files are
+rechecked before removal; the directory and unrecognized contents stay in place.
 Nothing is selected by default, and refreshing or changing category clears the
 selection. Expand **About this cleanup** for the full explanation and technical
 details. Open **Protected and inspect-only data** to see what was not eligible.
@@ -300,7 +302,7 @@ outcomes. A missing or malformed result does not establish what was removed.
 Limits include 128 top-level entries, 64 KiB of cleanup arguments, 1 KiB per
 display path, and 2,048 records or 1 MiB of path data per reviewed tree. Names
 that cannot be transported safely are refused, and external command output
-is bounded. Trash and cache Scan return up to 32 entries per page. The
+is bounded. Trash and cache Scan return up to 32 top-level entries per internal batch. The
 per-tree verification bound still applies to each individual Trash directory.
 Journal and Pacman take only `v1` and a request ID, with no path
 list or command arguments. Their outcome describes whether the policy ran,

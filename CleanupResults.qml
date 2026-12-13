@@ -6,6 +6,7 @@ import "Dashboard.js" as Dashboard
 Column {
   id: results
   required property var outcome
+  property int visibleEntries: 48
   spacing: Style.space(8)
   readonly property bool success: outcome.status === "removed" || outcome.status === "completed"
   DashboardText {
@@ -59,7 +60,7 @@ Column {
     font.bold: true
   }
   Repeater {
-    model: results.outcome.removed || []
+    model: (results.outcome.removed || []).slice(0, results.visibleEntries)
     DashboardText {
       required property string modelData
       width: results.width
@@ -74,7 +75,7 @@ Column {
     font.bold: true
   }
   Repeater {
-    model: results.outcome.details || []
+    model: (results.outcome.details || []).slice(0, results.visibleEntries)
     DashboardText {
       required property string modelData
       width: results.width
@@ -82,6 +83,12 @@ Column {
       wrapMode: Text.WrapAnywhere
       subdued: true
     }
+  }
+  DashboardText {
+    width: parent.width
+    visible: results.visibleEntries < Math.max((results.outcome.removed || []).length, (results.outcome.details || []).length)
+    text: "Scroll to see the rest of the receipt."
+    subdued: true
   }
   DashboardText { width: parent.width; text: "Reclaimed space was not measured."; subdued: true }
 }

@@ -73,6 +73,7 @@ readonly SCAN_PAGE_SIZE=32 MAX_LIST_BYTES=16777216
 
 TOTAL=0
 ITEMS_JSON=""
+ITEM_MEMBERS=""
 declare -A counts=([removed]=0 [skipped]=0 [partial]=0 [failed]=0 [uncertain]=0)
 
 usage() {
@@ -122,6 +123,7 @@ emit_result() {
     "$request_id" "$category" "${root_state:-available}" "$total" "$items"
   printf ',"page":%d,"has_more":%s,"discovered_bytes":%s,"unlisted_entries":%d' \
     "${page:-0}" "${has_more:-false}" "${discovered:-null}" "${unlisted:-0}"
+  printf ',"inventory":"%s"' "${inventory:-}"
   if [[ "$category" == cache ]]; then
     # This presentation metadata is read only on Scan and has no role in Clean.
     if [[ -x /usr/bin/python3 && -f "$CACHE_KNOWLEDGE_FILE" && -r "$CACHE_KNOWLEDGE_FILE" ]]; then
@@ -175,6 +177,7 @@ add_item() {
   ITEMS_JSON+="{\"path\":\"$(json_escape "$path")\",\"size\":$size,\"ino\":\"$ino\",\"tree\":\"$tree\",\"eligibility\":\"$eligibility\",\"reason_code\":\"$reason\""
   if [[ "$category" == cache ]]; then
     ITEMS_JSON+=",\"cache_type\":\"$cache_type\",\"excluded_size_bytes\":$excluded_size"
+    if [[ -n "$ITEM_MEMBERS" ]]; then ITEMS_JSON+=",\"members\":[$ITEM_MEMBERS]"; fi
   fi
   ITEMS_JSON+="}"
   if [[ "$size" != null && ( "$category" != cache || "$eligibility" == eligible ) ]]; then
@@ -584,7 +587,7 @@ scan_reviewed() {
   local BOUNDARY_PATHS BOUNDARY_RECORDS BOUNDARY_REASON HOME_DEVICE MOUNT_SNAPSHOT
   local path metadata scan_reason="" count=0 root_state=available
   local has_more=false discovered=null unlisted=0 first=$((page * SCAN_PAGE_SIZE))
-  local cache_usage=null
+  local cache_usage=null inventory=""
   local tree_reason tree_size tree_ino tree_token eligibility
   local -A manifest_dirs
   if ! capture_boundary; then
@@ -618,6 +621,8 @@ scan_reviewed() {
     report_boundary_refusal enumeration_failed
     return 1
   fi
+  inventory=$(sha256sum < "$workdir/paths") || return 1
+  inventory=${inventory%% *}
   # Advisory accounting only. This never establishes deletion eligibility.
   if [[ "$category" == trash ]]; then
     discovered=$(discovered_size "$CATEGORY_ROOT") || discovered=null
@@ -753,6 +758,7 @@ cache_leaf_type() {
     thumbnails/normal|thumbnails/large|thumbnails/x-large|thumbnails/xx-large) printf thumbnails ;;
     fontconfig) printf fontconfig ;;
     mise/node|mise/python) printf mise ;;
+    yay/*) if [[ "$dir" =~ $YAY_PACKAGE_DIR && "$dir" != *'/.' && "$dir" != *'/..' ]]; then printf yay; fi ;;
     mesa_shader_cache/*) if [[ "$dir" =~ ^mesa_shader_cache/[0-9a-f]{2}$ ]]; then printf mesa; fi ;;
   esac
 }
@@ -894,13 +900,19 @@ review_cache_group() {
   case "$type" in
     yay)
       tree_reason=yay_checkout_unverified
-      yay_git_snapshot=$(yay_git_records "$candidate") || return 1
+      yay_git_snapshot=$(yay_git_records "$container") || return 1
       depth=direct
       ;;
     mise|mesa) depth=direct ;;
   esac
-  review_tree "$candidate" "$type" "$records" "$depth" || return 1
-  if [[ -n "$leaf" ]]; then
+  if [[ "$leaf" == yay ]]; then
+    # Retention and log eligibility depend on the whole checkout, even when
+    # only one previously reviewed file was explicitly selected.
+    review_tree "$container" "$type" "$records" direct || return 1
+  else
+    review_tree "$candidate" "$type" "$records" "$depth" || return 1
+  fi
+  if [[ -n "$leaf" && "$leaf" != yay ]]; then
     printf '%s\0' "$container" | stat_records >> "$records" || return 1
   fi
   if ! boundary_is_current; then
@@ -914,7 +926,7 @@ review_cache_group() {
     return 1
   fi
   while IFS= read -r -d '' path && IFS= read -r -d '' size; do
-    if [[ "${path%/*}" != "$container" || ( -n "$leaf" && "$path" != "$candidate" ) ||
+    if [[ "${path%/*}" != "$container" ||
           ! "$size" =~ ^(0|[1-9][0-9]{0,14})$ ]]; then
       tree_reason=unverifiable_tree
       return 1
@@ -925,6 +937,7 @@ review_cache_group() {
       tree_reason=unverifiable_tree
       return 1
     fi
+    if [[ -n "$leaf" && "$path" != "$candidate" ]]; then continue; fi
     approved["$path"]=$atime
     selected=$((selected + size))
     cache_count=$((cache_count + 1))
@@ -937,11 +950,65 @@ review_cache_group() {
   tree_size=$selected
   if [[ "$type" == yay ]]; then
     tree_reason=yay_checkout_unverified
-    [[ $(yay_git_records "$candidate") == "$yay_git_snapshot" ]] &&
+    [[ $(yay_git_records "$container") == "$yay_git_snapshot" ]] &&
       yay_evidence_digest=$(sha256sum < "$workdir/yay-evidence") || return 1
+  fi
+  if [[ -n "$leaf" ]]; then
+    # Reuse the verifier-approved record, including its exact file identity.
+    # Do not replace it with a new stat taken after format verification.
+    if [[ "$leaf" == yay ]]; then
+      cache_member_record "$candidate" "$records" > "$workdir/member" || return 1
+      cat -- "$workdir/member" > "$records" || return 1
+    fi
+    cache_member_identity "$candidate" "$records" "$type"
+    return
   fi
   digest=$(sha256sum < "$workdir/approved") &&
     tree_token=$(bind_fingerprint "$tree_token" "${digest%% *}${yay_evidence_digest%% *}$yay_git_snapshot")
+}
+
+cache_member_record() {
+  local target=$1 kind dev ino size mtime ctime links path
+  while IFS= read -r -d '' kind && IFS= read -r -d '' dev &&
+    IFS= read -r -d '' ino && IFS= read -r -d '' size &&
+    IFS= read -r -d '' mtime && IFS= read -r -d '' ctime &&
+    IFS= read -r -d '' links && IFS= read -r -d '' path; do
+    if [[ "$path" == "$target" ]]; then
+      printf '%s\0' "$kind" "$dev" "$ino" "$size" "$mtime" "$ctime" "$links" "$path"
+      return
+    fi
+  done < "$2"
+  return 1
+}
+
+cache_member_identity() {
+  local target=$1 digest
+  digest=$(cache_member_record "$target" "$2" | sha256sum) || return 1
+  tree_token=$(bind_fingerprint "${digest%% *}" "$3:${approved[$target]}") || return 1
+  IFS= read -r -d '' tree_ino < <(cache_member_record "$target" "$2" | {
+    IFS= read -r -d '' _ && IFS= read -r -d '' _ && IFS= read -r -d '' ino && printf '%s\0' "$ino"
+  })
+}
+
+cache_members() {
+  local group=$1 type=$2 CATEGORY_ROOT=$1
+  local BOUNDARY_PATHS BOUNDARY_RECORDS BOUNDARY_REASON HOME_DEVICE MOUNT_SNAPSHOT
+  local kind dev ino size mtime ctime links path digest fingerprint
+  capture_boundary || return 1
+  [[ $(stat --printf='%F:%d:%i' -- "$group") == "${manifest_dirs[$group]-}" ]] || return 1
+  while IFS= read -r -d '' kind && IFS= read -r -d '' dev &&
+    IFS= read -r -d '' ino && IFS= read -r -d '' size &&
+    IFS= read -r -d '' mtime && IFS= read -r -d '' ctime &&
+    IFS= read -r -d '' links && IFS= read -r -d '' path; do
+    [[ -n "${approved[$path]-}" && "${path%/*}" == "$group" ]] || continue
+    displayable_path "$path" || return 1
+    digest=$(printf '%s\0' "$kind" "$dev" "$ino" "$size" "$mtime" "$ctime" "$links" "$path" | sha256sum) ||
+      return 1
+    fingerprint=$(bind_fingerprint "${digest%% *}" "$type:${approved[$path]}") || return 1
+    [[ -z "$ITEM_MEMBERS" ]] || ITEM_MEMBERS+=,
+    ITEM_MEMBERS+="{\"path\":\"$(json_escape "$path")\",\"size\":$size,\"ino\":\"$ino\",\"tree\":\"$fingerprint\"}"
+  done < "$3"
+  boundary_is_current
 }
 
 scan_cache_item() {
@@ -964,11 +1031,19 @@ scan_cache_item() {
   fi
   if [[ -n "$cache_type" ]]; then
     if review_cache_group "$path" "$cache_type" "$workdir/records"; then
+      if [[ -z $(cache_leaf_type "${path#"$CACHE_ROOT"/}") ]] &&
+         ! cache_members "$path" "$cache_type" "$workdir/records"; then
+        ITEM_MEMBERS=""
+        add_item "$path" null 0 "" blocked unverifiable_tree "$cache_type"
+        return
+      fi
       if boundary_is_current; then
         add_item "$path" "$tree_size" "$tree_ino" "$tree_token" eligible reviewed "$cache_type" "$cache_excluded"
       else
+        ITEM_MEMBERS=""
         add_item "$path" null 0 "" blocked root_changed "$cache_type"
       fi
+      ITEM_MEMBERS=""
       return
     fi
     cache_reason=$tree_reason
@@ -1004,7 +1079,7 @@ manifest_parents_are_current() {
 # record files, so no recursive deletion is needed even for the temporary state.
 cleanup_manifest_tmp() {
   local dir=$1
-  rm -f -- "$dir/records" "$dir/approved" "$dir/paths" "$dir/yay-evidence" 2>/dev/null
+  rm -f -- "$dir/records" "$dir/approved" "$dir/paths" "$dir/yay-evidence" "$dir/member" 2>/dev/null
   rmdir -- "$dir" 2>/dev/null
 }
 
@@ -1067,7 +1142,7 @@ remove_reviewed_entry() {
         *) evidence_reason=yay_log_eligibility_changed ;;
       esac
       if ! timeout -k 1 5 /usr/bin/python3 -I "$CACHE_FORMAT" yay-recheck \
-           "$candidate" "$workdir" "${entry##*/}" "${!yay_removed_archives[@]}" 2>/dev/null; then
+           "${entry%/*}" "$workdir" "${entry##*/}" "${!yay_removed_archives[@]}" 2>/dev/null; then
         item_reason=$evidence_reason
         break
       fi
@@ -1075,7 +1150,7 @@ remove_reviewed_entry() {
         item_reason=root_changed
         break
       fi
-      if [[ $(yay_git_records "$candidate") != "$yay_git_snapshot" ]]; then
+      if [[ $(yay_git_records "${entry%/*}") != "$yay_git_snapshot" ]]; then
         item_reason=yay_checkout_unverified
         break
       fi

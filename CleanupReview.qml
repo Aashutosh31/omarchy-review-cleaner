@@ -18,6 +18,7 @@ Item {
   property bool readOnly: false
   property string error: ""
   property int topicIndex: 0
+  property int visibleEntries: 48
   readonly property var topics: Knowledge.reviewTopics(category, entries)
   readonly property var topic: Knowledge.topic(topics[topicIndex], metadata)
   signal cancelled()
@@ -30,6 +31,10 @@ Item {
     anchors.bottom: actions.top
     anchors.bottomMargin: Style.space(8)
     width: parent.width
+    onContentYChanged: {
+      if (contentY > 0 && contentY + height >= contentHeight - 100 && review.visibleEntries < review.entries.length)
+        review.visibleEntries += 48
+    }
 
     StorageSummary {
       width: parent.width
@@ -45,7 +50,7 @@ Item {
       visible: !review.policy
       DashboardText { text: "Selected for review"; font.bold: true }
       Repeater {
-        model: review.policy ? [] : review.entries
+        model: review.policy ? [] : review.entries.slice(0, review.visibleEntries)
         CandidateRow {
           required property var modelData
           width: parent.width
@@ -53,6 +58,12 @@ Item {
           cache: review.category === "cache"
           showPath: true
         }
+      }
+      DashboardText {
+        width: parent.width
+        visible: review.visibleEntries < review.entries.length
+        text: "Scroll to inspect the remaining reviewed entries."
+        subdued: true
       }
     }
 

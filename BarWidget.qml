@@ -29,6 +29,11 @@ BarWidget {
   property var scanErrors: ({})
   property string scanCategory: ""
   property var pageRequest: null
+  property int scanPage: 0
+  property var bulkSelection: null
+  property string listingNotice: ""
+  property int visibleLimit: 48
+  property var expandedGroups: ({})
   readonly property bool scanning: scanCategory !== ""
   readonly property bool scanningDestination: !!destinationKey &&
     (scanCategory === destinationKey || (!!pageRequest && pageRequest.key === destinationKey))
@@ -41,25 +46,30 @@ BarWidget {
     Dashboard.scanOrder.forEach(function(key) {
       var result = root.scans[key]
       if (result && root.now - result.scannedAt < root.maximumScanAge &&
-          !root.scanErrors[key] && root.scanCategory !== key &&
-          (!root.pageRequest || root.pageRequest.key !== key)) fresh[key] = result
+          !root.scanErrors[key] && (root.scanCategory !== key || root.scanPage > 0)) fresh[key] = result
     })
     return fresh
   }
   readonly property var currentScan: freshScans[destinationKey] || null
   readonly property var currentItems: currentScan ? currentScan.items : []
+  readonly property var cacheGroups: categoryKey === "cache" ? Dashboard.cacheGroups(currentItems) : []
   readonly property string scanError: scanErrors[destinationKey] || ""
   readonly property string policyReason: currentScan ? currentScan.reason_code : ""
   readonly property var visibleUsage: currentScan ? currentScan.visible_usage_bytes : null
   property var selectedPaths: []
+  readonly property var selectedLookup: {
+    var names = Object.create(null)
+    selectedPaths.forEach(function(path) { names[path] = true })
+    return names
+  }
   readonly property var selectedItems: currentItems.filter(function(item) {
-    return item.eligibility === "eligible" && root.selectedPaths.indexOf(item.path) !== -1
+    return item.eligibility === "eligible" && root.selectedLookup[item.path]
   })
   readonly property real selectedSize: Dashboard.eligibleBytes(selectedItems)
   readonly property bool scanStale: !!scans[destinationKey] && now - scans[destinationKey].scannedAt >= maximumScanAge
   readonly property bool reviewExpired: !!review && now - review.scannedAt >= maximumScanAge
-  readonly property bool canReview: !!destination && !scanningDestination
-    && !cleaning && !cleanProcess.running && !scanError && !scanStale
+  readonly property bool canReview: !!destination && !!currentScan && !bulkSelection && !scanningDestination
+    && !cleaning && !cleanProcess.running && !scanError && !scanStale && !listingNotice
     && (policyTab ? !!currentScan && (developmentPreview || currentScan.policy_ready) : selectedItems.length > 0)
   readonly property var scanCacheKnowledge: scans.cache ? scans.cache.metadata : {}
   readonly property var sharedCacheKnowledge: {
@@ -78,6 +88,9 @@ BarWidget {
   readonly property var reviewItems: review ? review.items : []
   readonly property real reviewSize: review ? review.size : 0
   property bool cleaning: false
+  property int cleanOffset: 0
+  property var cleanBatch: []
+  property var cleanAggregate: null
   property string confirmError: ""
   property var cleanupResult: null
   property bool showProtected: false
@@ -107,6 +120,8 @@ BarWidget {
   function close() {
     if (cleaning) return
     review = null
+    bulkSelection = null
+    pageRequest = null
     popupOpen = false
   }
   function toggle() { if (popupOpen) close(); else open() }
@@ -120,6 +135,9 @@ BarWidget {
     }
     destinationKey = key
     selectedPaths = []
+    listingNotice = ""
+    visibleLimit = 48
+    expandedGroups = {}
     cleanupResult = null
     showProtected = false
     inspectGuide.expanded = false
@@ -131,6 +149,9 @@ BarWidget {
   function showOverview() {
     if (cleaning || confirmOpen) return
     destinationKey = ""
+    bulkSelection = null
+    pageRequest = null
+    listingNotice = ""
     cleanupResult = null
     selectedPaths = []
     maybeScan()
@@ -149,7 +170,7 @@ BarWidget {
   }
 
   function toggleSelection(path) {
-    if (policyTab || !destination || scanningDestination || scanStale || cleaning || confirmOpen || cleanupResult
+    if (policyTab || !destination || bulkSelection || !currentScan || scanStale || cleaning || confirmOpen || cleanupResult
         || !currentItems.some(function(item) { return item.path === path && item.eligibility === "eligible" }))
       return
     selectedPaths = selectedPaths.indexOf(path) === -1 ? selectedPaths.concat(path)
@@ -172,12 +193,13 @@ BarWidget {
     var key = [destinationKey].concat(Dashboard.scanOrder).find(function(id) {
       return id && !root.freshScans[id] && !root.scanErrors[id]
     })
-    if (key) startScan(key, scans[key] ? scans[key].page : 0)
+    if (key) startScan(key, 0)
   }
 
   function startScan(key, page) {
     if (scanning || scanProcess.running) return
     var category = Dashboard.destination(key).category
+    scanPage = page || 0
     scanCategory = key
     scanRequestId = "scan-" + (++requestSerial)
     var command = ["/usr/bin/timeout", "-k", "2", "75", "/usr/bin/bash", "-p",
@@ -189,14 +211,78 @@ BarWidget {
     scanProcess.running = true
   }
 
-  function changePage(offset) {
-    if (!currentScan || scanningDestination || cleaning || confirmOpen) return
-    var page = currentScan.page + offset
-    if (page < 0 || (offset > 0 && !currentScan.hasMore)) return
-    selectedPaths = []
-    inspection.contentY = 0
-    pageRequest = { key: destinationKey, page: page }
+  function requestMore() {
+    if (!currentScan || !currentScan.hasMore || scanningDestination || listingNotice ||
+        cleaning || confirmOpen || cleanupResult) return
+    pageRequest = { key: destinationKey, page: currentScan.page + 1 }
     maybeScan()
+  }
+
+  function loadNearBottom() {
+    if (!inspection.visible || policyTab || !currentScan || bulkSelection ||
+        inspection.contentY + inspection.height < inspection.contentHeight - 100) return
+    var moreRows = categoryKey === "cache"
+      ? cacheGroups.length > visibleLimit || cacheGroups.some(function(group) {
+        return root.expandedGroups[group.key] && group.items.length > root.visibleLimit
+      })
+      : currentItems.filter(function(item) { return item.eligibility === "eligible" }).length > visibleLimit
+    if (showProtected && currentItems.filter(function(item) {
+      return item.eligibility !== "eligible"
+    }).length > visibleLimit) moreRows = true
+    if (moreRows) {
+      var y = inspection.contentY
+      visibleLimit += 32
+      restoreListingPosition(destinationKey, y)
+    }
+    else requestMore()
+  }
+
+  function restoreListingPosition(key, y) {
+    Qt.callLater(function() {
+      if (key === root.destinationKey && inspection.visible)
+        inspection.contentY = Math.min(y, Math.max(0, inspection.contentHeight - inspection.height))
+    })
+  }
+
+  function selectAll(group) {
+    if (!currentScan || listingNotice || bulkSelection || cleaning || confirmOpen) return
+    bulkSelection = { key: destinationKey, group: group }
+    finishDiscovery()
+  }
+
+  function finishDiscovery() {
+    if (!bulkSelection || bulkSelection.key !== destinationKey || !currentScan) return
+    if (currentScan.hasMore) {
+      requestMore()
+      return
+    }
+    var group = bulkSelection.group
+    var wanted = currentItems.filter(function(item) {
+      return item.eligibility === "eligible" && (!group || item.group === group)
+    })
+    var existing = group ? selectedPaths.slice() : []
+    wanted.forEach(function(item) {
+      if (!group || !selectedLookup[item.path]) existing.push(item.path)
+    })
+    selectedPaths = existing
+    bulkSelection = null
+  }
+
+  function deselectAll() {
+    if (bulkSelection && pageRequest && pageRequest.key === bulkSelection.key) pageRequest = null
+    bulkSelection = null
+    selectedPaths = []
+  }
+
+  function toggleGroup(group) {
+    if (group.items.length && currentScan && !currentScan.hasMore &&
+        group.items.every(function(item) { return !!root.selectedLookup[item.path] })) {
+      selectedPaths = selectedItems.filter(function(item) {
+        return item.group !== group.key
+      }).map(function(item) { return item.path })
+    } else {
+      selectAll(group.key)
+    }
   }
 
   function refresh() {
@@ -208,6 +294,11 @@ BarWidget {
       invalidate(destinationKey)
     }
     selectedPaths = []
+    bulkSelection = null
+    pageRequest = null
+    listingNotice = ""
+    visibleLimit = 48
+    inspection.contentY = 0
     maybeScan()
   }
 
@@ -233,22 +324,42 @@ BarWidget {
       throw new Error("Invalid scan")
     var items = []
     var seen = Object.create(null)
-    for (var i = 0; i < parsed.items.length; i++) {
-      var item = parsed.items[i]
-      if (!item || typeof item.path !== "string" || item.path.length > 4096) continue
+    function append(item, type, eligibility, reason, excluded, container) {
+      if (!item || typeof item.path !== "string" || item.path.length > 4096)
+        throw new Error("Invalid path")
       if (seen[item.path]) throw new Error("Duplicate review entry")
       seen[item.path] = true
-      if (!policy && item.eligibility === "eligible"
+      if (!policy && eligibility === "eligible"
           && (!item.path.startsWith("/") || !Number.isSafeInteger(item.size) || item.size < 0
             || typeof item.ino !== "string" || !/^[1-9][0-9]{0,19}$/.test(item.ino)
             || typeof item.tree !== "string" || !/^[0-9a-f]{64}$/.test(item.tree)
-            || (category === "cache" && Knowledge.cacheTopicKeys(item.cache_type)[0] === "unknown")))
+            || (category === "cache" && Knowledge.cacheTopicKeys(type)[0] === "unknown")))
         throw new Error("Invalid reviewed entry")
       items.push(Object.freeze({
         path: item.path, size: Number.isSafeInteger(item.size) && item.size >= 0 ? item.size : null,
-        ino: item.ino, tree: item.tree, eligibility: item.eligibility, reason: item.reason_code,
-        cacheType: item.cache_type || "", excluded: Dashboard.validBytes(item.excluded_size_bytes)
+        ino: item.ino, tree: item.tree, eligibility: eligibility, reason: reason,
+        cacheType: type, excluded: Dashboard.validBytes(excluded),
+        group: Dashboard.cacheGroup(type, container || item.path.substring(0, item.path.lastIndexOf("/")))
       }))
+    }
+    for (var i = 0; i < parsed.items.length; i++) {
+      var item = parsed.items[i]
+      if (category === "cache" && item && item.eligibility === "eligible" && item.members !== undefined) {
+        if (!Array.isArray(item.members) || !item.members.length || item.members.length > 2048)
+          throw new Error("Invalid cache members")
+        var sum = 0
+        item.members.forEach(function(member, index) {
+          if (!member || typeof member.path !== "string" ||
+              member.path.substring(0, member.path.lastIndexOf("/")) !== item.path)
+            throw new Error("Invalid cache member path")
+          append(member, item.cache_type, "eligible", "reviewed",
+            index === 0 ? item.excluded_size_bytes : null, item.path)
+          sum += member.size
+        })
+        if (sum !== item.size) throw new Error("Invalid cache selection size")
+      } else {
+        append(item, item.cache_type || "", item.eligibility, item.reason_code, item.excluded_size_bytes, "")
+      }
     }
     return {
       items: items.sort(function(a, b) { return (b.size || 0) - (a.size || 0) }),
@@ -259,6 +370,7 @@ BarWidget {
       discovered: Dashboard.validBytes(parsed.discovered_bytes),
       cacheUsage: parsed.cache_usage || null,
       page: Number.isSafeInteger(parsed.page) && parsed.page >= 0 ? parsed.page : 0,
+      inventory: typeof parsed.inventory === "string" ? parsed.inventory : "",
       hasMore: parsed.has_more === true,
       unlisted: Number.isSafeInteger(parsed.unlisted_entries) && parsed.unlisted_entries > 0 ? parsed.unlisted_entries : 0,
       metadata: category === "cache" ? Dashboard.validMetadata(parsed.cache_registry) : {},
@@ -274,10 +386,26 @@ BarWidget {
     if (exitCode === 0) {
       try {
         var next = Object.assign({}, scans)
-        next[key] = readScan(category, raw)
+        var result = readScan(category, raw)
+        if (result.page !== scanPage) throw new Error("Mismatched scan batch")
+        if (scanPage > 0) {
+          var previous = scans[key]
+          if (!previous || previous.page + 1 !== scanPage || !result.inventory ||
+              result.inventory !== previous.inventory) throw new Error("Listing changed")
+          var paths = new Set(previous.items.map(function(item) { return item.path }))
+          if (result.items.some(function(item) { return paths.has(item.path) }))
+            throw new Error("Repeated scan entries")
+          result.items = previous.items.concat(result.items)
+          result.scannedAt = previous.scannedAt
+          result.unlisted += previous.unlisted
+        }
+        next[key] = result
+        var y = inspection.contentY
         scans = next
+        if (scanPage > 0 && key === destinationKey) restoreListingPosition(key, y)
       } catch (error) {
-        setScanError(key, "Could not verify the scan response.")
+        scanFailed(key, scanPage > 0 ? "The listing changed or could not be loaded. Refresh to review it again."
+          : "Could not verify the scan response.")
       }
     } else {
       var message = exitCode === 124 || exitCode === 137 ? "The scan timed out. Use Refresh to retry."
@@ -291,10 +419,21 @@ BarWidget {
       } catch (error) {
         // A missing response does not establish a result.
       }
-      setScanError(key, message)
+      scanFailed(key, message)
     }
     scanCategory = ""
-    if (popupOpen) Qt.callLater(maybeScan)
+    if (popupOpen) Qt.callLater(function() {
+      finishDiscovery()
+      maybeScan()
+      if (inspection.contentY > 0) loadNearBottom()
+    })
+  }
+
+  function scanFailed(key, message) {
+    if (scanPage > 0 && key === destinationKey) {
+      listingNotice = message
+      bulkSelection = null
+    } else if (scanPage === 0) setScanError(key, message)
   }
 
   function setScanError(category, message) {
@@ -328,7 +467,7 @@ BarWidget {
       return "Policy preview unavailable"
     }
     var page = Dashboard.pageStorage(result)
-    return Dashboard.bytes(page.eligible) + (page.unreviewed ? " verified on this page · other entries unreviewed"
+    return Dashboard.bytes(page.eligible) + (page.unreviewed ? " verified so far · other entries unreviewed"
       : " verified eligible")
       + (page.protectedBytes > 0 ? " · " + Dashboard.bytes(page.protectedBytes) + " protected" : "")
       + (page.unavailable ? " · some estimates unavailable" : "")
@@ -358,24 +497,43 @@ BarWidget {
     now = Date.now()
     if (scanning || scanProcess.running || cleaning || cleanProcess.running ||
         !review || review.destination !== destinationKey || reviewExpired) return
-    cleanRequestId = "clean-" + (++requestSerial)
-    var args = ["bash", backendPath, "clean", review.category, "v1", cleanRequestId]
-    if (review.category === "trash" || review.category === "cache") {
-      if (review.items.length < 1 || review.items.length > maxReviewedItems) return
-      for (var i = 0; i < review.items.length; i++) {
-        var item = review.items[i]
-        args.push(item.path, String(item.size), item.ino, item.tree)
-      }
-      var commandBytes = args.reduce(function(total, arg) {
-        return total + encodeURIComponent(arg).replace(/%[0-9A-F]{2}/g, "x").length + 1
-      }, 0)
-      if (commandBytes > maxCleanupCommandBytes) {
-        confirmError = "This review is too large to clean in one step. Nothing was changed."
-        return
-      }
+    if (!policyTab && !review.items.length) return
+    if (review.category === "cache") {
+      // Process eligible build logs before their matching package archives.
+      var order = review.items.slice().sort(function(left, right) {
+        return Number(left.cacheType === "yay" && /\.pkg\.tar\./.test(left.path.split("/").pop()))
+          - Number(right.cacheType === "yay" && /\.pkg\.tar\./.test(right.path.split("/").pop()))
+      })
+      review = Object.freeze(Object.assign({}, review, {items: Object.freeze(order)}))
     }
     cleaning = true
     confirmError = ""
+    cleanOffset = 0
+    cleanAggregate = null
+    startCleanBatch()
+  }
+
+  function startCleanBatch() {
+    cleanRequestId = "clean-" + (++requestSerial)
+    var args = ["bash", backendPath, "clean", review.category, "v1", cleanRequestId]
+    var commandBytes = args.join("").length + args.length
+    var batch = []
+    while (cleanOffset + batch.length < review.items.length && batch.length < 32) {
+      var item = review.items[cleanOffset + batch.length]
+      var record = [item.path, String(item.size), item.ino, item.tree]
+      var bytes = record.reduce(function(total, arg) {
+        return total + encodeURIComponent(arg).replace(/%[0-9A-F]{2}/g, "x").length + 1
+      }, 0)
+      if (commandBytes + bytes > maxCleanupCommandBytes) break
+      args = args.concat(record)
+      batch.push(item)
+      commandBytes += bytes
+    }
+    if (review.items.length && !batch.length) {
+      finishCleanup({status: cleanOffset ? "partial" : "refused", message: "A reviewed path exceeded the command limit."})
+      return
+    }
+    cleanBatch = batch
     cleanProcess.command = args
     cleanLaunchTimeout.start()
     cleanProcess.running = true
@@ -434,21 +592,57 @@ BarWidget {
     var bytes = Number.isSafeInteger(result.estimated_removed_bytes) && result.estimated_removed_bytes >= 0
       ? result.estimated_removed_bytes : null
     return { status: expected, counts: counts, details: details, removed: removed, estimatedBytes: bytes,
-      message: category === "cache" ? "Result by selected cache group." : "Result by reviewed Trash entry." }
+      message: category === "cache" ? "Result by selected cache file." : "Result by reviewed Trash entry." }
   }
 
   function handleClean(exitCode, raw) {
     if (!cleaning || !review) return
+    var result
+    try {
+      result = readOutcome(review.category, exitCode, raw, cleanBatch)
+    } catch (error) {
+      result = { status: "uncertain", message: "Could not verify what changed in this batch." }
+    }
+    if (policyTab) { finishCleanup(result); return }
+    var aggregate = cleanAggregate || { counts: {removed: 0, skipped: 0, partial: 0, failed: 0, uncertain: 0},
+      details: [], removed: [], estimatedBytes: 0 }
+    if (result.counts) {
+      Object.keys(aggregate.counts).forEach(function(status) {
+        aggregate.counts[status] += result.counts[status]
+      })
+      aggregate.details = aggregate.details.concat(result.details)
+      aggregate.removed = aggregate.removed.concat(result.removed)
+      aggregate.estimatedBytes += result.estimatedBytes || 0
+      cleanOffset += cleanBatch.length
+    }
+    cleanAggregate = aggregate
+    if (result.status === "uncertain" || !result.counts) {
+      aggregate.status = result.status === "uncertain" ? "uncertain"
+        : aggregate.counts.removed || aggregate.counts.partial ? "partial" : result.status
+      aggregate.message = result.message + (cleanOffset < review.items.length
+        ? " Remaining batches were not run." : "")
+    } else if (cleanOffset < review.items.length) {
+      Qt.callLater(startCleanBatch)
+      return
+    } else {
+      aggregate.status = aggregate.counts.removed === review.items.length ? "removed"
+        : aggregate.counts.removed || aggregate.counts.partial ? "partial"
+        : aggregate.counts.failed ? "failed" : "skipped"
+      aggregate.message = cleanOffset > cleanBatch.length ? "Reviewed entries were processed in batches." : result.message
+    }
+    finishCleanup(aggregate)
+  }
+
+  function finishCleanup(result) {
     var category = review.category
     var key = review.destination
-    try {
-      cleanupResult = readOutcome(category, exitCode, raw, review.items)
-    } catch (error) {
-      cleanupResult = { status: "uncertain", message: "Could not verify what changed. Review Cleaner is refreshing the listing." }
-    }
+    cleanupResult = result
     cleaning = false
     review = null
+    cleanBatch = []
+    cleanAggregate = null
     selectedPaths = []
+    visibleLimit = 48
     invalidate(key)
     // The User Cache result carries the discovered size of all cache folders.
     if (category === "cache" && key !== "cache") invalidate("cache")
@@ -468,7 +662,11 @@ BarWidget {
     running: root.popupOpen
     onTriggered: {
       root.now = Date.now()
-      if (root.scanStale) root.selectedPaths = []
+      if (root.scanStale) {
+        root.selectedPaths = []
+        root.bulkSelection = null
+        root.pageRequest = null
+      }
       root.maybeScan()
     }
   }
@@ -658,13 +856,17 @@ BarWidget {
         anchors.bottomMargin: Style.space(8)
         width: parent.width
         visible: !!root.destination && !root.confirmOpen && !root.cleanupResult
+        onMovementEnded: root.loadNearBottom()
+        onContentYChanged: if (contentY > 0) root.loadNearBottom()
+        onContentHeightChanged: if (visible && contentHeight < height) Qt.callLater(root.loadNearBottom)
         StorageSummary {
           width: parent.width
           metrics: root.policyTab ? [root.categoryKey === "journal"
             ? { label: "Visible journal usage", value: Dashboard.bytes(root.visibleUsage) }
             : { label: "Visible package archives", value: Dashboard.bytes(root.visibleUsage) }]
             : [{ label: "Discovered in category", value: Dashboard.bytes(Dashboard.discovered(root.destinationKey, root.freshScans)) },
-               { label: "Eligible · this page", value: root.destination ? Dashboard.bytes(Dashboard.estimate(root.destinationKey, root.freshScans)) : "Unavailable" },
+               { label: root.currentScan && root.currentScan.hasMore ? "Verified eligible so far" : "Verified eligible",
+                 value: root.destination ? Dashboard.bytes(Dashboard.estimate(root.destinationKey, root.freshScans)) : "Unavailable" },
                { label: "Selected estimate", value: Dashboard.bytes(root.selectedSize) }]
           note: root.policyTab ? (root.categoryKey === "journal" ? "50 MiB policy · no exact deletion list"
             : "Keep three versions · advisory preview: " + (root.currentScan && root.policyReason !== "unsupported_configuration"
@@ -682,30 +884,32 @@ BarWidget {
         Row {
           width: parent.width
           spacing: Style.space(8)
-          visible: !root.policyTab && !!root.currentScan
-            && (root.currentScan.page > 0 || root.currentScan.hasMore)
-          Button { text: "Previous"; enabled: !!root.currentScan && root.currentScan.page > 0
-            focusable: true; bordered: true; onClicked: root.changePage(-1) }
-          DashboardText { text: root.currentScan ? "Page " + (root.currentScan.page + 1) : "" }
-          Button { text: "Next"; enabled: !!root.currentScan && root.currentScan.hasMore
-            focusable: true; bordered: true; onClicked: root.changePage(1) }
+          visible: !root.policyTab
+          Button {
+            objectName: "selectAllEligible"
+            text: "Select All Eligible"
+            enabled: !!root.currentScan && !root.bulkSelection && !root.listingNotice
+              && (root.currentScan.hasMore || root.currentItems.some(function(item) { return item.eligibility === "eligible" }))
+            focusable: true; bordered: true; onClicked: root.selectAll("")
+          }
+          Button {
+            text: "Deselect All"
+            enabled: root.selectedPaths.length > 0 || !!root.bulkSelection
+            focusable: true; bordered: true; onClicked: root.deselectAll()
+          }
+        }
+        DashboardText {
+          width: parent.width
+          visible: !root.policyTab && (!!root.bulkSelection || !!root.listingNotice || root.scanningDestination)
+          text: root.listingNotice || (root.bulkSelection
+            ? "Finding all eligible entries… " + root.currentItems.length + " checked so far."
+            : "Checking more entries…")
         }
         DashboardText {
           width: parent.width
           visible: !root.policyTab && !!root.currentScan && root.currentScan.unlisted > 0
           text: root.currentScan ? root.currentScan.unlisted + (root.currentScan.unlisted === 1
             ? " entry could not be displayed safely." : " entries could not be displayed safely.") : ""
-        }
-        Button {
-          text: "Select eligible on this page"
-          visible: !root.policyTab && !!root.currentScan
-            && root.currentItems.filter(function(item) { return item.eligibility === "eligible" }).length > 1
-          enabled: !!root.currentScan
-          focusable: true
-          bordered: true
-          onClicked: root.selectedPaths = root.currentItems.filter(function(item) {
-            return item.eligibility === "eligible"
-          }).map(function(item) { return item.path })
         }
         DashboardText {
           width: parent.width
@@ -734,13 +938,14 @@ BarWidget {
             visible: !!root.currentScan && !root.currentItems.some(function(item) {
               return root.policyTab || item.eligibility === "eligible"
             })
-            text: root.policyTab ? "No preview entries." : "No eligible entries in this category."
+            text: root.policyTab ? "No preview entries." : root.currentScan && root.currentScan.hasMore
+              ? "No eligible entries found yet." : "No eligible entries in this category."
             subdued: true
           }
           Repeater {
-            model: inspection.visible ? root.currentItems.filter(function(item) {
+            model: inspection.visible && root.categoryKey !== "cache" ? root.currentItems.filter(function(item) {
               return root.policyTab || item.eligibility === "eligible"
-            }) : []
+            }).slice(0, root.visibleLimit) : []
             CandidateRow {
               required property var modelData
               objectName: "candidate-" + modelData.path.split("/").pop()
@@ -748,12 +953,62 @@ BarWidget {
               entry: modelData
               cache: root.categoryKey === "cache"
               selectable: !root.policyTab
-              selectionEnabled: !!root.currentScan
-              checked: root.selectedPaths.indexOf(modelData.path) !== -1
+              selectionEnabled: !!root.currentScan && !root.bulkSelection
+              checked: !!root.selectedLookup[modelData.path]
               advisory: root.policyTab
               showPath: !cache
               description: cache ? (root.sharedCacheKnowledge[modelData.cacheType] || {}).contents || modelData.path : ""
               onToggled: root.toggleSelection(modelData.path)
+            }
+          }
+        }
+        Repeater {
+          model: inspection.visible ? root.cacheGroups.slice(0, root.visibleLimit) : []
+          Column {
+            id: cacheSection
+            required property var modelData
+            width: parent.width
+            spacing: Style.space(4)
+            readonly property bool expanded: !!root.expandedGroups[modelData.key]
+            readonly property int selectedCount: modelData.items.filter(function(item) {
+              return !!root.selectedLookup[item.path]
+            }).length
+            CategoryRow {
+              width: parent.width
+              objectName: "cacheGroup-" + cacheSection.modelData.key
+              heading: cacheSection.modelData.title
+              summary: (cacheSection.expanded ? "Hide files" : "Inspect files") + " · "
+                + cacheSection.selectedCount + " selected"
+              value: Dashboard.bytes(cacheSection.modelData.size)
+              onClicked: {
+                var groups = Object.assign({}, root.expandedGroups)
+                groups[cacheSection.modelData.key] = !cacheSection.expanded
+                root.expandedGroups = groups
+              }
+            }
+            Button {
+              text: root.currentScan && !root.currentScan.hasMore &&
+                cacheSection.selectedCount === cacheSection.modelData.items.length
+                ? "Deselect group" : "Select group"
+              enabled: !root.bulkSelection && !root.listingNotice
+              focusable: true
+              bordered: true
+              onClicked: root.toggleGroup(cacheSection.modelData)
+            }
+            Repeater {
+              model: cacheSection.expanded ? cacheSection.modelData.items.slice(0, root.visibleLimit) : []
+              CandidateRow {
+                required property var modelData
+                objectName: "candidate-" + modelData.path.split("/").pop()
+                width: cacheSection.width
+                entry: modelData
+                cache: true
+                showPath: true
+                selectable: true
+                selectionEnabled: !root.bulkSelection
+                checked: !!root.selectedLookup[modelData.path]
+                onToggled: root.toggleSelection(modelData.path)
+              }
             }
           }
         }
@@ -782,7 +1037,7 @@ BarWidget {
           }
           Repeater {
             model: inspection.visible && root.showProtected
-              ? root.currentItems.filter(function(item) { return item.eligibility !== "eligible" }) : []
+              ? root.currentItems.filter(function(item) { return item.eligibility !== "eligible" }).slice(0, root.visibleLimit) : []
             CandidateRow {
               required property var modelData
               width: parent.width
@@ -808,7 +1063,7 @@ BarWidget {
           if (root.policyTab) return "Review policy"
           if (root.categoryKey === "trash")
             return "Review " + root.selectedItems.length + (root.selectedItems.length === 1 ? " selected entry" : " selected entries")
-          return "Review " + root.selectedItems.length + (root.selectedItems.length === 1 ? " selected group" : " selected groups")
+          return "Review " + root.selectedItems.length + (root.selectedItems.length === 1 ? " selected file" : " selected files")
         }
         bordered: true
         focusable: true
@@ -843,18 +1098,27 @@ BarWidget {
       }
 
       DashboardViewport {
+        id: receipt
         anchors.top: header.bottom
         anchors.topMargin: Style.space(10)
         anchors.bottom: resultBack.top
         anchors.bottomMargin: Style.space(8)
         width: parent.width
         visible: !!root.cleanupResult
+        property int visibleEntries: 48
+        onVisibleChanged: if (visible) { contentY = 0; visibleEntries = 48 }
+        onContentYChanged: {
+          if (contentY > 0 && contentY + height >= contentHeight - 100 && root.cleanupResult &&
+              visibleEntries < Math.max((root.cleanupResult.removed || []).length, (root.cleanupResult.details || []).length))
+            visibleEntries += 48
+        }
         Loader {
           width: parent.width
           active: !!root.cleanupResult
           sourceComponent: CleanupResults {
             objectName: "cleanupResultPanel"
             outcome: root.cleanupResult || {}
+            visibleEntries: receipt.visibleEntries
           }
         }
       }

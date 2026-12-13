@@ -60,7 +60,29 @@ function pageStorage(result) {
     }
   })
   return { eligible: eligibleBytes(result.items), protectedBytes: protectedBytes,
-    unreviewed: result.page > 0 || result.hasMore || result.unlisted > 0, unavailable: unavailable }
+    unreviewed: result.hasMore || result.unlisted > 0, unavailable: unavailable }
+}
+
+function cacheGroup(type, container) {
+  return type === "yay" || type === "mise" ? type + ":" + container : type
+}
+
+function cacheGroups(items) {
+  var byKey = Object.create(null)
+  var groups = []
+  items.forEach(function(item) {
+    if (item.eligibility !== "eligible") return
+    if (!byKey[item.group]) {
+      var title = { thumbnails: "Thumbnails", fontconfig: "Fontconfig", mesa: "Mesa shader cache" }[item.group]
+        || item.group.split("/").pop()
+      byKey[item.group] = { key: item.group, title: title, items: [], size: 0 }
+      groups.push(byKey[item.group])
+    }
+    var group = byKey[item.group]
+    group.items.push(item)
+    group.size += item.size
+  })
+  return groups
 }
 
 function bytes(value) {
