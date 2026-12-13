@@ -28,15 +28,18 @@ BarWidget {
   property var scans: ({})
   property var scanErrors: ({})
   property string scanCategory: ""
+  property var scanRetry: null
+  property int scanAttempt: 0
   property var pageRequest: null
   property int scanPage: 0
   property var bulkSelection: null
   property string listingNotice: ""
   property int visibleLimit: 48
   property var expandedGroups: ({})
-  readonly property bool scanning: scanCategory !== ""
+  readonly property bool scanning: scanCategory !== "" || !!scanRetry
   readonly property bool scanningDestination: !!destinationKey &&
-    (scanCategory === destinationKey || (!!pageRequest && pageRequest.key === destinationKey))
+    (scanCategory === destinationKey || (!!scanRetry && scanRetry.key === destinationKey) ||
+      (!!pageRequest && pageRequest.key === destinationKey))
   property real now: Date.now()
   property int requestSerial: 0
   property string scanRequestId: ""
@@ -178,7 +181,7 @@ BarWidget {
   }
 
   function categoryPending(key) {
-    return scanCategory === key || (!!pageRequest && pageRequest.key === key)
+    return scanCategory === key || (!!scanRetry && scanRetry.key === key) || (!!pageRequest && pageRequest.key === key)
       || (!freshScans[key] && !scanErrors[key])
   }
 
@@ -196,10 +199,11 @@ BarWidget {
     if (key) startScan(key, 0)
   }
 
-  function startScan(key, page) {
+  function startScan(key, page, attempt) {
     if (scanning || scanProcess.running) return
     var category = Dashboard.destination(key).category
     scanPage = page || 0
+    scanAttempt = attempt || 0
     scanCategory = key
     scanRequestId = "scan-" + (++requestSerial)
     var command = ["/usr/bin/timeout", "-k", "2", "75", "/usr/bin/bash", "-p",
@@ -410,14 +414,26 @@ BarWidget {
     } else {
       var message = exitCode === 124 || exitCode === 137 ? "The scan timed out. Use Refresh to retry."
         : "The scan could not be completed."
+      var reason = ""
       try {
         var refusal = JSON.parse(raw)
         if (refusal.protocol_version === 1 && refusal.request_id === scanRequestId
             && refusal.category === category && refusal.operation === "scan"
-            && refusal.completeness === "unavailable")
-          message = Knowledge.reason(refusal.reason_code)
+            && refusal.completeness === "unavailable") {
+          reason = refusal.reason_code
+          message = Knowledge.reason(reason)
+        }
       } catch (error) {
         // A missing response does not establish a result.
+      }
+      var retryable = reason === "root_changed" || reason === "enumeration_failed"
+        || reason === "operation_busy" || reason === "scratch_unavailable" || reason === "lock_unavailable"
+      if (retryable && scanAttempt < 3 && popupOpen && !cleaning) {
+        scanRetry = { key: key, page: scanPage, attempt: scanAttempt + 1 }
+        scanCategory = ""
+        retryScanTimer.interval = 250 * (scanAttempt + 1)
+        retryScanTimer.restart()
+        return
       }
       scanFailed(key, message)
     }
@@ -654,6 +670,20 @@ BarWidget {
     if (!popupOpen) return
     now = Date.now()
     showOverview()
+  }
+
+  Timer {
+    id: retryScanTimer
+    interval: 350
+    onTriggered: {
+      var request = root.scanRetry
+      if (!request) return
+      if (scanProcess.running) { restart(); return }
+      root.scanRetry = null
+      if (root.popupOpen && (request.page === 0 || root.destinationKey === request.key))
+        root.startScan(request.key, request.page, request.attempt)
+      else root.maybeScan()
+    }
   }
 
   Timer {
