@@ -2,6 +2,9 @@
 
 ## 2.0.1
 
+- Show pending scans per category and reuse completed results during navigation.
+- Support a Btrfs subvolume at the standard Pacman cache root with the revised
+  optional helper. Nested mounts and custom paths remain unsupported.
 - Browse Trash and cache inventories in bounded pages and choose individual
   entries or the eligible entries on the current page. Large supported cache
   groups can be reviewed file by file.

@@ -9,24 +9,11 @@ var destinations = [
   { key: "journal", category: "journal", label: "System Journal", subtitle: "Archived system logs", icon: "󰈙" }
 ]
 
-var scanOrder = ["trash", "cache", "pacman", "journal"]
+var scanOrder = ["trash", "cache", "pacman", "journal", "yay", "mise"]
 var estimateKeys = ["cache", "yay", "mise", "trash"]
 
 function destination(key) {
   return destinations.find(function(entry) { return entry.key === key })
-}
-
-function groupFor(item) {
-  if (item.cacheType === "mise" || item.reason === "mise_layout_unsupported") return "mise"
-  if (item.cacheType === "yay" || item.reason === "yay_no_candidates") return "yay"
-  return "cache"
-}
-
-function itemsFor(key, result) {
-  if (!result) return []
-  return destination(key).category === "cache"
-    ? result.items.filter(function(item) { return groupFor(item) === key })
-    : result.items
 }
 
 function eligibleBytes(items) {
@@ -43,8 +30,8 @@ function eligibleBytes(items) {
 }
 
 function estimate(key, results) {
-  var result = results[destination(key).category]
-  return result ? eligibleBytes(itemsFor(key, result)) : null
+  var result = results[key]
+  return result ? eligibleBytes(result.items) : null
 }
 
 function validBytes(value) {
@@ -53,11 +40,14 @@ function validBytes(value) {
 
 function storage(results) {
   var discovered = 0, known = 0, protectedBytes = 0, protectedKnown = false, unavailable = false
-  var categories = ["trash", "cache"]
+  var categories = estimateKeys
   categories.forEach(function(key) {
     var scan = results[key]
-    if (!scan || scan.discovered === null) unavailable = true
-    else { discovered += scan.discovered; known++ }
+    if (!scan) unavailable = true
+    if (key === "trash" || key === "cache") {
+      if (!scan || scan.discovered === null) unavailable = true
+      else { discovered += scan.discovered; known++ }
+    }
     if (!scan) return
     if (scan.unlisted) unavailable = true
     scan.items.forEach(function(item) {

@@ -2,8 +2,9 @@
 
 This hotfix makes large Trash and supported cache inventories reviewable in
 pages, separates discovered and reviewed storage estimates, and adds verified
-Mesa multi-file shader cache cleanup. The optional `2.0.0-1` Pacman helper
-is unchanged. See the [changelog](CHANGELOG.md) for details.
+Mesa multi-file shader cache cleanup. Completed category scans stay available
+while other scans finish. The revised optional Pacman helper supports the
+standard Btrfs package-cache subvolume. See the [changelog](CHANGELOG.md).
 
 ## v2.0.0
 

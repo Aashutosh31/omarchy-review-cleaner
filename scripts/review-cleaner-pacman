@@ -43,6 +43,26 @@ mount_table() {
   printf '%s' "$table"
 }
 
+supported_mounts() {
+  local root target fields fstype mounted=0
+  while IFS=' ' read -r _ _ _ root target fields; do
+    printf -v target '%b' "$target"
+    case "$target" in
+      "$cache")
+        # A separately mounted Btrfs subvolume is an explicit cache root.
+        # Require a single real subvolume root (inode 256), not a directory bind.
+        [[ "$fields" == *" - "* ]] || return 1
+        fstype=${fields#* - }
+        [[ "$fstype" == 'btrfs '* && "$root" == /* && "$root" != / && "$mounted" == 0 ]] || return 1
+        [[ $(/usr/bin/stat -c %i -- "$cache") == 256 ]] || return 1
+        mounted=1
+        ;;
+      /var/cache/pacman|/var/cache/pacman/*|/var/lib/pacman|/var/lib/pacman/*|/etc/pacman.conf)
+        return 1 ;;
+    esac
+  done <<< "${1%$'\n.'}"
+}
+
 configured_policy() {
   local cache_dirs db_path root_dir
   cache_dirs=$(/usr/bin/timeout -k 1 5 /usr/bin/pacman-conf --config "$config" CacheDir 2>/dev/null |
@@ -64,8 +84,9 @@ supported_paccache() {
 ignorable_download_directory() {
   local record child
   [[ "${1##*/}" =~ ^download-[A-Za-z0-9]{6}$ ]] || return 1
-  record=$(/usr/bin/stat --printf='%F:%u:%U:%a' -- "$1" 2>/dev/null) || return 1
-  [[ "$record" == directory:0:*:700 || "$record" == directory:*:alpm:700 ]] || return 1
+  record=$(/usr/bin/stat --printf='%d:%F:%u:%U:%a' -- "$1" 2>/dev/null) || return 1
+  [[ "$record" == "$cache_device":directory:0:*:700 ||
+     "$record" == "$cache_device":directory:*:alpm:700 ]] || return 1
   # Native paccache ignores these subdirectories. A user cannot open a
   # private alpm directory, so only the privileged pass verifies emptiness.
   if (( EUID == 0 )); then
@@ -75,8 +96,8 @@ ignorable_download_directory() {
 }
 
 safe_inventory() {
-  local path name key type owner mode links count=0 records
-  local pattern='^([a-z0-9@._+-]+)-([A-Za-z0-9._+]+)-([0-9]+(\.[0-9]+)?)-([A-Za-z0-9_]+)\.pkg\.tar(\.(zst|xz|gz|bz2|lrz|lzo|Z))?(\.sig)?$'
+  local path name key type owner mode links device count=0 records
+  local pattern='^([a-z0-9@._+-]+)-(([0-9]+:)?[A-Za-z0-9._+]+)-([0-9]+(\.[0-9]+)?)-([A-Za-z0-9_]+)\.pkg\.tar(\.(zst|xz|gz|bz2|lrz|lzo|Z))?(\.sig)?$'
   archives=() versions=() archive_groups=() archive_versions=()
   /usr/bin/timeout -k 1 15 /usr/bin/find "$cache" -mindepth 1 -maxdepth 1 -print0 2>/dev/null |
     /usr/bin/head -c "$((bytes_limit + 1))" > "$scratch/names" || return 1
@@ -92,17 +113,18 @@ safe_inventory() {
       *) continue ;;
     esac
     [[ "$path" == "$cache/$name" && "$name" =~ $pattern ]] || return 1
-    key=${BASH_REMATCH[1]}:${BASH_REMATCH[2]}:${BASH_REMATCH[3]}:${BASH_REMATCH[5]}
+    key=${BASH_REMATCH[1]}:${BASH_REMATCH[2]}:${BASH_REMATCH[4]}:${BASH_REMATCH[6]}
     if [[ "$name" != *.sig ]]; then
       [[ -z "${versions[$key]-}" ]] || return 1
       versions["$key"]=1
-      archive_groups["$path"]=${BASH_REMATCH[1]}:${BASH_REMATCH[5]}
-      archive_versions["$path"]=${BASH_REMATCH[2]}-${BASH_REMATCH[3]}
+      archive_groups["$path"]=${BASH_REMATCH[1]}:${BASH_REMATCH[6]}
+      archive_versions["$path"]=${BASH_REMATCH[2]}-${BASH_REMATCH[4]}
     fi
     records=$(/usr/bin/stat --printf='%F:%u:%a:%h:%d:%i:%s:%y:%z' -- "$path" 2>/dev/null) || return 1
-    IFS=: read -r type owner mode links _ <<< "$records"
+    IFS=: read -r type owner mode links device _ <<< "$records"
     [[ ( "$type" == 'regular file' || "$type" == 'regular empty file' ) &&
-        "$owner" == 0 && "$links" == 1 && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+        "$owner" == 0 && "$links" == 1 && "$device" == "$cache_device" &&
+        "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
     (( (8#$mode & 022) == 0 )) || return 1
     archives["$path"]=$records
   done < "$scratch/names"
@@ -207,13 +229,8 @@ esac
 
 identity=$(root_records) && configured_policy || finish unsupported_configuration
 mounts=$(mount_table) || finish unsupported_configuration
-while IFS=' ' read -r _ _ _ _ target _; do
-  printf -v target '%b' "$target"
-  case "$target" in
-    /var/cache/pacman|/var/cache/pacman/*|/var/lib/pacman|/var/lib/pacman/*|/etc/pacman.conf)
-      finish unsupported_configuration ;;
-  esac
-done <<< "${mounts%$'\n.'}"
+supported_mounts "$mounts" || finish unsupported_configuration
+cache_device=$(/usr/bin/stat -c %d -- "$cache") || finish unsupported_configuration
 supported_paccache || finish unsupported_paccache
 [[ ! -e "$lock" && ! -L "$lock" ]] || finish transaction_busy
 

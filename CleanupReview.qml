@@ -13,6 +13,7 @@ Item {
   required property real estimate
   property bool policy: category === "pacman" || category === "journal"
   property bool busy: false
+  property bool waiting: false
   property bool expired: false
   property bool readOnly: false
   property string error: ""
@@ -127,12 +128,13 @@ Item {
     Button {
       objectName: "confirmCleanupButton"
       width: (parent.width - parent.spacing) / 2
-      text: review.readOnly ? "Cleanup disabled" : review.busy ? "Cleanup is running…" : "Confirm cleanup"
+      text: review.readOnly ? "Cleanup disabled" : review.busy ? "Cleanup is running…"
+        : review.waiting ? "Waiting for scan…" : "Confirm cleanup"
       foreground: Commons.Color.urgent
       background: Util.alpha(Commons.Color.urgent, 0.12)
       bordered: true
       focusable: true
-      enabled: !review.readOnly && !review.busy && !review.expired
+      enabled: !review.readOnly && !review.busy && !review.waiting && !review.expired
       onClicked: review.confirmed()
     }
   }

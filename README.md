@@ -45,9 +45,11 @@ confirmation runs the fixed removal policy: retain the three newest archive
 versions for each package and architecture in `/var/cache/pacman/pkg`. The
 policy does not uninstall packages. The helper uses `/etc/pacman.conf` to
 verify the standard system root, cache and `/var/lib/pacman` database. Custom
-configuration, dedicated mounts at the cache or database (including Btrfs
-subvolume mounts), unsupported archive names or versions, missing
-authorization components, and unsafe cache contents do not enable cleanup.
+configuration, unsupported archive names or versions, missing authorization
+components, and unsafe cache contents do not enable cleanup. The revised
+helper supports a single Btrfs subvolume mounted exactly at
+`/var/cache/pacman/pkg`. Nested mounts, other dedicated cache mounts, and
+database mounts are refused.
 If the helper is unavailable, any verified candidates remain visible as a preview. If
 there are no candidates, the button explains that there are no older
 archives to review. Neither state requests administrator approval.
@@ -197,7 +199,9 @@ omarchy plugin remove aashutosh31.reviewcleaner
 
 Installing the widget requires no administrator access. For Pacman **cleanup**
 (rather than preview), follow the [separate Arch package instructions](packaging/README.md)
-using the matching helper (`2.0.0-1` also supports plugin v2.0.1).
+using the matching helper. The published `2.0.0-1` helper remains compatible
+with unmounted standard cache paths, but Btrfs cache-subvolume cleanup
+requires the revised `2.0.1-1` helper.
 The plugin requests fresh administrator approval
 for each Pacman cleanup. Journal uses the system's existing `journalctl`
 and PolicyKit; it does not need this helper. Removing the widget does not

@@ -9,6 +9,7 @@ Button {
   required property string summary
   property string value: ""
   property string symbol: ""
+  property bool loading: false
   property color tone: Commons.Color.accent
   focusable: true
   Accessible.name: heading + (value ? ", " + value : "")
@@ -65,7 +66,13 @@ Button {
     DashboardText {
       id: chevron
       anchors.verticalCenter: parent.verticalCenter
-      text: Commons.I18n.rightToLeft ? "‹" : "›"
+      text: row.loading ? "󰦖" : Commons.I18n.rightToLeft ? "‹" : "›"
+      RotationAnimator on rotation {
+        running: row.loading && row.visible && !Style.reduceMotion
+        from: 0; to: 360
+        duration: Style.duration(800)
+        loops: Animation.Infinite
+      }
       subdued: true
     }
   }

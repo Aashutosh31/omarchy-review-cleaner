@@ -25,23 +25,30 @@ BarWidget {
   readonly property var destination: Dashboard.destination(destinationKey)
   readonly property string categoryKey: destination ? destination.category : ""
   readonly property bool policyTab: categoryKey === "pacman" || categoryKey === "journal"
-  readonly property string cacheScope: destinationKey === "cache" ? "user"
-    : destinationKey === "yay" || destinationKey === "mise" ? destinationKey : "all"
   property var scans: ({})
   property var scanErrors: ({})
-  property bool overviewScan: false
   property string scanCategory: ""
-  property string scanScope: "all"
+  property var pageRequest: null
   readonly property bool scanning: scanCategory !== ""
-  property int viewGeneration: 0
-  property int scanGeneration: 0
+  readonly property bool scanningDestination: !!destinationKey &&
+    (scanCategory === destinationKey || (!!pageRequest && pageRequest.key === destinationKey))
   property real now: Date.now()
   property int requestSerial: 0
   property string scanRequestId: ""
   property string cleanRequestId: ""
-  readonly property var currentScan: scans[categoryKey] || null
-  readonly property var currentItems: destination ? Dashboard.itemsFor(destinationKey, currentScan) : []
-  readonly property string scanError: scanErrors[categoryKey] || ""
+  readonly property var freshScans: {
+    var fresh = {}
+    Dashboard.scanOrder.forEach(function(key) {
+      var result = root.scans[key]
+      if (result && root.now - result.scannedAt < root.maximumScanAge &&
+          !root.scanErrors[key] && root.scanCategory !== key &&
+          (!root.pageRequest || root.pageRequest.key !== key)) fresh[key] = result
+    })
+    return fresh
+  }
+  readonly property var currentScan: freshScans[destinationKey] || null
+  readonly property var currentItems: currentScan ? currentScan.items : []
+  readonly property string scanError: scanErrors[destinationKey] || ""
   readonly property string policyReason: currentScan ? currentScan.reason_code : ""
   readonly property var visibleUsage: currentScan ? currentScan.visible_usage_bytes : null
   property var selectedPaths: []
@@ -49,9 +56,9 @@ BarWidget {
     return item.eligibility === "eligible" && root.selectedPaths.indexOf(item.path) !== -1
   })
   readonly property real selectedSize: Dashboard.eligibleBytes(selectedItems)
-  readonly property bool scanStale: !!currentScan && now - currentScan.scannedAt >= maximumScanAge
+  readonly property bool scanStale: !!scans[destinationKey] && now - scans[destinationKey].scannedAt >= maximumScanAge
   readonly property bool reviewExpired: !!review && now - review.scannedAt >= maximumScanAge
-  readonly property bool canReview: !!destination && !scanning && !scanProcess.running
+  readonly property bool canReview: !!destination && !scanningDestination
     && !cleaning && !cleanProcess.running && !scanError && !scanStale
     && (policyTab ? !!currentScan && (developmentPreview || currentScan.policy_ready) : selectedItems.length > 0)
   readonly property var scanCacheKnowledge: scans.cache ? scans.cache.metadata : {}
@@ -75,7 +82,7 @@ BarWidget {
   property var cleanupResult: null
   property bool showProtected: false
   readonly property var overviewSegments: Dashboard.estimateKeys.map(function(key, index) {
-    var size = Dashboard.estimate(key, root.scans)
+    var size = Dashboard.estimate(key, root.freshScans)
     return { label: Dashboard.destination(key).label, size: size,
       color: [Commons.Color.accent, Commons.Color.warning,
         Qt.tint(Commons.Color.accent, Util.alpha(Commons.Color.popups.text, 0.45)), Commons.Color.popups.text][index] }
@@ -83,12 +90,11 @@ BarWidget {
   readonly property real overviewBytes: overviewSegments.reduce(function(sum, segment) {
     return sum + segment.size
   }, 0)
-  readonly property var overviewStorage: Dashboard.storage(scans)
+  readonly property var overviewStorage: Dashboard.storage(freshScans)
   readonly property string freshness: {
-    if (scanning) return ""
-    if (destination) return currentScan ? scanAgeText(currentScan.scannedAt) : ""
-    var times = Dashboard.scanOrder.filter(function(key) { return !!root.scans[key] })
-      .map(function(key) { return root.scans[key].scannedAt })
+    if (destination) return currentScan ? scanAgeText(currentScan.scannedAt)
+      : scanStale ? "Scan expired · refreshing" : ""
+    var times = Object.keys(freshScans).map(function(key) { return root.freshScans[key].scannedAt })
     return times.length ? "Oldest result · " + scanAgeText(Math.min.apply(null, times)) : ""
   }
 
@@ -103,21 +109,23 @@ BarWidget {
     if (cleaning) return
     review = null
     popupOpen = false
-    overviewScan = false
   }
   function toggle() { if (popupOpen) close(); else open() }
 
   function openDestination(key) {
+    now = Date.now()
     if (cleaning || confirmOpen || !Dashboard.destination(key)) return
+    if (categoryPending(key)) {
+      maybeScan()
+      return
+    }
     destinationKey = key
-    overviewScan = false
     selectedPaths = []
     cleanupResult = null
     showProtected = false
     inspectGuide.expanded = false
     inspectGuide.topicKey = inspectGuide.keys[0]
     inspection.contentY = 0
-    maybeScan()
     Qt.callLater(navBack.forceActiveFocus)
   }
 
@@ -126,8 +134,6 @@ BarWidget {
     destinationKey = ""
     cleanupResult = null
     selectedPaths = []
-    overviewScan = true
-    if (scans.cache && scans.cache.scope !== "all") invalidate("cache")
     maybeScan()
     Qt.callLater(dashboard.forceActiveFocus)
   }
@@ -144,50 +150,54 @@ BarWidget {
   }
 
   function toggleSelection(path) {
-    if (policyTab || !destination || scanning || scanStale || cleaning || confirmOpen || cleanupResult
+    if (policyTab || !destination || scanningDestination || scanStale || cleaning || confirmOpen || cleanupResult
         || !currentItems.some(function(item) { return item.path === path && item.eligibility === "eligible" }))
       return
     selectedPaths = selectedPaths.indexOf(path) === -1 ? selectedPaths.concat(path)
       : selectedPaths.filter(function(selected) { return selected !== path })
   }
 
-  function maybeScan() {
-    if (!popupOpen || scanning || scanProcess.running || cleaning || cleanProcess.running) return
-    var category = categoryKey
-    if (!category && overviewScan) {
-      category = Dashboard.scanOrder.find(function(key) {
-        return !root.scanErrors[key] && (!root.scans[key]
-          || (key === "cache" && root.scans.cache.scope !== "all"))
-      })
-    }
-    if (category === "cache" && scans.cache && scans.cache.scope !== cacheScope
-        && (scans.cache.hasMore || scans.cache.scope !== "all")) invalidate("cache")
-    if (category && !scans[category] && !scanErrors[category]) startScan(category)
+  function categoryPending(key) {
+    return scanCategory === key || (!!pageRequest && pageRequest.key === key)
+      || (!freshScans[key] && !scanErrors[key])
   }
 
-  function startScan(category, page) {
+  function maybeScan() {
+    if (!popupOpen || scanning || scanProcess.running || cleaning || cleanProcess.running || confirmOpen) return
+    if (pageRequest) {
+      var request = pageRequest
+      startScan(request.key, request.page)
+      pageRequest = null
+      return
+    }
+    var key = [destinationKey].concat(Dashboard.scanOrder).find(function(id) {
+      return id && !root.freshScans[id] && !root.scanErrors[id]
+    })
+    if (key) startScan(key, scans[key] ? scans[key].page : 0)
+  }
+
+  function startScan(key, page) {
     if (scanning || scanProcess.running) return
-    scanCategory = category
-    scanScope = category === "cache" ? cacheScope : "all"
-    scanGeneration = viewGeneration
+    var category = Dashboard.destination(key).category
+    scanCategory = key
     scanRequestId = "scan-" + (++requestSerial)
     var command = ["/usr/bin/timeout", "-k", "2", "75", "/usr/bin/bash", "-p",
       backendPath, "scan", category, "v1", scanRequestId]
     if (category === "trash" || category === "cache") command.push(String(page || 0))
-    if (scanScope !== "all") command.push(scanScope)
+    if (category === "cache") command.push(key === "cache" ? "user" : key)
     scanProcess.command = command
     scanLaunchTimeout.start()
     scanProcess.running = true
   }
 
   function changePage(offset) {
-    if (!currentScan || scanning || cleaning || confirmOpen) return
+    if (!currentScan || scanningDestination || cleaning || confirmOpen) return
     var page = currentScan.page + offset
     if (page < 0 || (offset > 0 && !currentScan.hasMore)) return
     selectedPaths = []
-    setScanError(categoryKey, "")
     inspection.contentY = 0
-    startScan(categoryKey, page)
+    pageRequest = { key: destinationKey, page: page }
+    maybeScan()
   }
 
   function refresh() {
@@ -195,9 +205,8 @@ BarWidget {
     if (!destination) {
       scans = {}
       scanErrors = {}
-      overviewScan = true
     } else {
-      invalidate(categoryKey)
+      invalidate(destinationKey)
     }
     selectedPaths = []
     maybeScan()
@@ -249,7 +258,6 @@ BarWidget {
       candidate_count: policy ? parsed.candidate_count : 0,
       previewBytes: Dashboard.validBytes(parsed.preview_bytes),
       discovered: Dashboard.validBytes(parsed.discovered_bytes),
-      scope: scanScope,
       page: Number.isSafeInteger(parsed.page) && parsed.page >= 0 ? parsed.page : 0,
       hasMore: parsed.has_more === true,
       unlisted: Number.isSafeInteger(parsed.unlisted_entries) && parsed.unlisted_entries > 0 ? parsed.unlisted_entries : 0,
@@ -260,20 +268,16 @@ BarWidget {
 
   function handleScan(exitCode, raw) {
     if (!scanCategory) return
-    var category = scanCategory
-    if (!popupOpen || scanGeneration !== viewGeneration) {
-      scanCategory = ""
-      if (popupOpen) Qt.callLater(maybeScan)
-      return
-    }
+    var key = scanCategory
+    var category = Dashboard.destination(key).category
     now = Date.now()
     if (exitCode === 0) {
       try {
         var next = Object.assign({}, scans)
-        next[category] = readScan(category, raw)
+        next[key] = readScan(category, raw)
         scans = next
       } catch (error) {
-        setScanError(category, "Could not verify the scan response.")
+        setScanError(key, "Could not verify the scan response.")
       }
     } else {
       var message = exitCode === 124 || exitCode === 137 ? "The scan timed out. Use Refresh to retry."
@@ -287,7 +291,7 @@ BarWidget {
       } catch (error) {
         // A missing response does not establish a result.
       }
-      setScanError(category, message)
+      setScanError(key, message)
     }
     scanCategory = ""
     if (popupOpen) Qt.callLater(maybeScan)
@@ -300,13 +304,13 @@ BarWidget {
   }
 
   function summaryFor(key) {
-    var category = Dashboard.destination(key).category
-    if (!scans[category]) return scanErrors[category] ? "Unavailable" : "Not scanned"
-    if (key === "journal") return Dashboard.bytes(scans[category].visible_usage_bytes) + " visible"
-    if (key === "pacman") return scans[category].previewBytes !== null && scans[category].candidate_count
-      ? Dashboard.bytes(scans[category].previewBytes) + " preview"
-      : scans[category].visible_usage_bytes !== null ? Dashboard.bytes(scans[category].visible_usage_bytes) + " in archives" : "Policy"
-    return Dashboard.bytes(Dashboard.estimate(key, scans))
+    var result = freshScans[key]
+    if (!result) return scanErrors[key] ? "Unavailable" : scanCategory === key ? "Scanning…" : "Pending"
+    if (key === "journal") return Dashboard.bytes(result.visible_usage_bytes) + " visible"
+    if (key === "pacman") return result.previewBytes !== null && result.candidate_count
+      ? Dashboard.bytes(result.previewBytes) + " preview"
+      : result.visible_usage_bytes !== null ? Dashboard.bytes(result.visible_usage_bytes) + " in archives" : "Policy"
+    return Dashboard.bytes(Dashboard.estimate(key, freshScans))
   }
 
   function openConfirmation() {
@@ -324,13 +328,15 @@ BarWidget {
   function cancelConfirmation() {
     if (cleaning) return
     review = null
+    maybeScan()
     Qt.callLater(reviewButton.forceActiveFocus)
   }
 
   function confirmCleanup() {
     if (developmentPreview) return
     now = Date.now()
-    if (cleaning || cleanProcess.running || !review || review.destination !== destinationKey || reviewExpired) return
+    if (scanning || scanProcess.running || cleaning || cleanProcess.running ||
+        !review || review.destination !== destinationKey || reviewExpired) return
     cleanRequestId = "clean-" + (++requestSerial)
     var args = ["bash", backendPath, "clean", review.category, "v1", cleanRequestId]
     if (review.category === "trash" || review.category === "cache") {
@@ -413,6 +419,7 @@ BarWidget {
   function handleClean(exitCode, raw) {
     if (!cleaning || !review) return
     var category = review.category
+    var key = review.destination
     try {
       cleanupResult = readOutcome(category, exitCode, raw, review.items)
     } catch (error) {
@@ -421,17 +428,16 @@ BarWidget {
     cleaning = false
     review = null
     selectedPaths = []
-    invalidate(category)
+    invalidate(key)
+    // The User Cache result carries the discovered size of all cache folders.
+    if (category === "cache" && key !== "cache") invalidate("cache")
     maybeScan()
     Qt.callLater(resultBack.forceActiveFocus)
   }
 
   onPopupOpenChanged: {
     if (!popupOpen) return
-    viewGeneration++
     now = Date.now()
-    scans = {}
-    scanErrors = {}
     showOverview()
   }
 
@@ -439,7 +445,11 @@ BarWidget {
     interval: 10000
     repeat: true
     running: root.popupOpen
-    onTriggered: root.now = Date.now()
+    onTriggered: {
+      root.now = Date.now()
+      if (root.scanStale) root.selectedPaths = []
+      root.maybeScan()
+    }
   }
 
   FileView {
@@ -553,7 +563,7 @@ BarWidget {
           DashboardText {
             width: parent.width
             text: root.cleaning ? (root.policyTab ? "Running policy · authorization may be required" : "Cleanup is running…")
-              : root.scanning ? "Scanning " + ({ cache: "user caches", trash: "Trash", pacman: "Pacman cache", journal: "Journal" })[root.scanCategory] + "…"
+              : root.scanningDestination ? (root.scanCategory === root.destinationKey ? "Scanning…" : "Waiting to scan…")
               : root.confirmOpen ? root.destination.label
               : root.cleanupResult ? root.destination.label : root.destination ? root.destination.subtitle : "Understand. Review. Clean."
             subdued: true
@@ -609,6 +619,8 @@ BarWidget {
               summary: modelData.subtitle
               symbol: modelData.icon
               value: root.summaryFor(modelData.key)
+              loading: root.categoryPending(modelData.key)
+              enabled: !loading
               onClicked: root.openDestination(modelData.key)
             }
           }
@@ -631,7 +643,7 @@ BarWidget {
           metrics: root.policyTab ? [root.categoryKey === "journal"
             ? { label: "Visible journal usage", value: Dashboard.bytes(root.visibleUsage) }
             : { label: "Visible package archives", value: Dashboard.bytes(root.visibleUsage) }]
-            : [{ label: "Eligible · this page", value: root.destination ? Dashboard.bytes(Dashboard.estimate(root.destinationKey, root.scans)) : "Unavailable" },
+            : [{ label: "Eligible · this page", value: root.destination ? Dashboard.bytes(Dashboard.estimate(root.destinationKey, root.freshScans)) : "Unavailable" },
                { label: "Selected estimate", value: Dashboard.bytes(root.selectedSize) }]
           note: root.policyTab ? (root.categoryKey === "journal" ? "50 MiB policy · no exact deletion list"
             : "Keep three versions · advisory preview: " + (root.currentScan && root.policyReason !== "unsupported_configuration"
@@ -643,10 +655,10 @@ BarWidget {
           spacing: Style.space(8)
           visible: !root.policyTab && !!root.currentScan
             && (root.currentScan.page > 0 || root.currentScan.hasMore)
-          Button { text: "Previous"; enabled: !root.scanning && root.currentScan && root.currentScan.page > 0
+          Button { text: "Previous"; enabled: !!root.currentScan && root.currentScan.page > 0
             focusable: true; bordered: true; onClicked: root.changePage(-1) }
           DashboardText { text: root.currentScan ? "Page " + (root.currentScan.page + 1) : "" }
-          Button { text: "Next"; enabled: !root.scanning && root.currentScan && root.currentScan.hasMore
+          Button { text: "Next"; enabled: !!root.currentScan && root.currentScan.hasMore
             focusable: true; bordered: true; onClicked: root.changePage(1) }
         }
         DashboardText {
@@ -659,7 +671,7 @@ BarWidget {
           text: "Select eligible on this page"
           visible: !root.policyTab && !!root.currentScan
             && root.currentItems.filter(function(item) { return item.eligibility === "eligible" }).length > 1
-          enabled: !root.scanning && !root.scanStale && !root.scanError
+          enabled: !!root.currentScan
           focusable: true
           bordered: true
           onClicked: root.selectedPaths = root.currentItems.filter(function(item) {
@@ -707,7 +719,7 @@ BarWidget {
               entry: modelData
               cache: root.categoryKey === "cache"
               selectable: !root.policyTab
-              selectionEnabled: !root.scanning && !root.scanStale
+              selectionEnabled: !!root.currentScan
               checked: root.selectedPaths.indexOf(modelData.path) !== -1
               advisory: root.policyTab
               showPath: !cache
@@ -793,6 +805,7 @@ BarWidget {
           metadata: root.sharedCacheKnowledge
           readOnly: root.developmentPreview
           busy: root.cleaning
+          waiting: root.scanning || scanProcess.running
           expired: root.reviewExpired
           error: root.reviewExpired && !root.cleaning ? "This scan is older than five minutes. Go back and refresh." : root.confirmError
           onCancelled: root.cancelConfirmation()

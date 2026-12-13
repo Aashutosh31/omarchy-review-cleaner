@@ -5,11 +5,11 @@ standard Pacman cache without it and never installs or upgrades it. Install it
 only if you want the widget to prune Pacman's standard cache. Trash, User
 Cache, Yay, Mise and Journal do not use this package.
 
-The helper requires Pacman's standard root, cache and database paths. A
-separately mounted cache or database is unsupported even at the standard
-path, including a Btrfs subvolume mounted at `/var/cache/pacman/pkg`. If
-the widget reports an unsupported cache layout, installing the helper
-will not enable pruning.
+The helper requires Pacman's standard root, cache and database paths. The
+`2.0.1-1` helper supports a single Btrfs subvolume mounted at
+`/var/cache/pacman/pkg`. It checks the subvolume root and mount table,
+requires every candidate to be on the cache device, and rejects nested mounts,
+stacked mounts, other dedicated cache mounts, and database mounts.
 
 ## Build and install on Arch
 
@@ -30,7 +30,7 @@ To install or upgrade the trusted local build, run from an administrator
 terminal (adjust the extension if your `PKGEXT` differs):
 
 ```bash
-sudo pacman -U "$build_dir/omarchy-review-cleaner-pacman-2.0.0-1-any.pkg.tar.zst"
+sudo pacman -U "$build_dir/omarchy-review-cleaner-pacman-2.0.1-1-any.pkg.tar.zst"
 pkaction --action-id org.omarchy.reviewcleaner.pacman.prune
 ```
 
@@ -42,10 +42,10 @@ sudo pacman -R omarchy-review-cleaner-pacman
 
 ## Package and authorization contract
 
-The plugin checks the exact helper and action contents. The `2.0.0-1` helper
-also matches the `2.0.1` plugin; this hotfix does not change the privileged
-payload. The package owns these two runtime paths; do not run the helper
-from a plugin checkout as root:
+The plugin checks the exact helper and action contents. The published
+`2.0.0-1` package still works for an unmounted standard cache and database,
+but must be upgraded for the Btrfs layout. The package owns these two runtime
+paths; do not run the helper from a plugin checkout as root:
 
 | Path | Owner and mode |
 |---|---|

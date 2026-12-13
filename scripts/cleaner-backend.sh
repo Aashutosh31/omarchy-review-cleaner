@@ -62,7 +62,8 @@ readonly PACMAN_PREVIEW="${BASH_SOURCE[0]%/*}/review-cleaner-pacman"
 readonly PACMAN_ACTION=/usr/share/polkit-1/actions/org.omarchy.reviewcleaner.pacman.policy
 # Do not silently fall back to generic pkexec when the reviewed action is absent.
 readonly PACMAN_ACTION_SHA=93543d89d89c8236816f1b637bd013dc0dcc6f2b2f22d4fc06498f1cf9d10a7d
-readonly PACMAN_HELPER_SHA=67cc58de25604383406b7e962ba92710dd810908a1dc614aa034f753d41d9b86
+readonly PACMAN_HELPER_SHA=89aeddb94e0af3c1e93d0ed2c8c8d232f790b812d4c2fbcdde2ba039ff1416be
+readonly PACMAN_LEGACY_SHA=67cc58de25604383406b7e962ba92710dd810908a1dc614aa034f753d41d9b86
 # A reviewed list larger than this is almost certainly a mistake or an attempt
 # to overflow the argument vector; refuse it rather than deleting at scale.
 readonly MAX_REVIEWED_ITEMS=128 MAX_REQUEST_BYTES=65536 MAX_PATH_BYTES=1024
@@ -478,7 +479,7 @@ journal_total_bytes() {
 }
 
 trusted_pacman_helper() {
-  local records type owner permissions links index=0
+  local records type owner permissions links digest mounts index=0
   records=$(/usr/bin/stat --printf='%F:%u:%a:%h\n' -- / /usr /usr/libexec /usr/share \
     /usr/share/polkit-1 /usr/share/polkit-1/actions "$PACMAN_HELPER" "$PACMAN_ACTION" 2>/dev/null) ||
     return 1
@@ -493,8 +494,12 @@ trusted_pacman_helper() {
     index=$((index + 1))
   done <<< "$records"
   [[ -x "$PACMAN_HELPER" &&
-     $(/usr/bin/sha256sum < "$PACMAN_HELPER") == "$PACMAN_HELPER_SHA "* &&
-     $(/usr/bin/sha256sum < "$PACMAN_ACTION") == "$PACMAN_ACTION_SHA "* ]]
+     $(/usr/bin/sha256sum < "$PACMAN_ACTION") == "$PACMAN_ACTION_SHA "* ]] || return 1
+  digest=$(/usr/bin/sha256sum < "$PACMAN_HELPER") || return 1
+  if [[ "$digest" == "$PACMAN_HELPER_SHA "* ]]; then return 0; fi
+  [[ "$digest" == "$PACMAN_LEGACY_SHA "* ]] && read_mount_table mounts || return 1
+  # The already-published helper deliberately refuses mounted caches.
+  awk '$5 ~ /^\/var\/(cache|lib)\/pacman(\/|$)/ { found=1 } END { exit found }' <<< "$mounts"
 }
 
 emit_policy_scan() {
