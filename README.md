@@ -19,6 +19,9 @@ User Cache offers selectable groups of verified, regenerable files.
   an estimate, not promised savings.
 - The dashboard shows when the listing was last scanned. Refresh before
   confirming a scan more than five minutes old.
+- Pacman shows how many archives the selected retention policy would remove.
+  Choose one to five versions to keep; three is recommended, and the preview
+  is recalculated for that choice.
 - Trash shows estimated logical payload sizes and allows a second review
   before cleanup. These estimates are not a measurement of reclaimed space.
 - Trash cleanup sends the reviewed snapshot to the backend, including
@@ -41,9 +44,14 @@ Uses [`paccache` 1.13.1](https://man.archlinux.org/man/paccache.8.en) to preview
 older package archives and signatures. The preview is bounded and uses NUL
 records; it is not the deletion list authorized by the user.
 
+Choose how many archive versions to keep per package and architecture. Three
+is recommended; the range is one to five. Changing the choice rescans the
+cache, so the preview always describes the selected policy.
+
 With the separately installed Pacman helper and its PolicyKit action, explicit
-confirmation runs the fixed removal policy: retain the three newest archive
-versions for each package and architecture in `/var/cache/pacman/pkg`. The
+confirmation runs the native removal policy with the same retention in
+`/var/cache/pacman/pkg`. The helper validates the count again and refuses
+anything outside the supported range. The
 policy does not uninstall packages. The helper uses `/etc/pacman.conf` to
 verify the standard system root, cache and `/var/lib/pacman` database. Custom
 configuration, unsupported archive names or versions, missing authorization
@@ -56,8 +64,8 @@ there are no candidates, the button explains that there are no older
 archives to review. Neither state requests administrator approval.
 
 The helper reserves libalpm's `db.lck` before validating live candidates and
-running paccache. It verifies that the preview leaves three distinct newer
-versions, rechecks the inventory before native removal, and checks afterward
+running paccache. It verifies that the preview leaves the chosen number of
+distinct newer versions, rechecks the inventory before native removal, and checks afterward
 that retained files are unchanged. Tools that bypass that lock or use another
 database can still race. An existing lock is never removed. See the
 [optional helper and recovery documentation](packaging/README.md).
@@ -203,8 +211,9 @@ omarchy plugin remove aashutosh31.reviewcleaner
 Installing the widget requires no administrator access. For Pacman **cleanup**
 (rather than preview), follow the [separate Arch package instructions](packaging/README.md)
 using the matching helper. The published `2.0.0-1` helper remains compatible
-with unmounted standard cache paths, but Btrfs cache-subvolume cleanup
-requires the revised `2.0.1-1` helper.
+with unmounted standard cache paths, but its retention is fixed at three
+versions; Btrfs cache-subvolume cleanup and a selectable retention require the
+revised `2.0.1-1` helper.
 The plugin requests fresh administrator approval
 for each Pacman cleanup. Journal uses the system's existing `journalctl`
 and PolicyKit; it does not need this helper. Removing the widget does not
@@ -259,8 +268,9 @@ remove the separately installed package.
   The payload name could also reappear, or the sidecar be replaced, after the
   final absence or sidecar check. The operation lock coordinates Review
   Cleaner instances, not file managers or other writers.
-- Pacman cleanup is a fixed native policy on the standard package cache
-  through the separately installed root-owned helper. Its preview is advisory.
+- Pacman cleanup is a native policy on the standard package cache through the
+  separately installed root-owned helper. The review chooses the retention and
+  the helper validates it again. Its preview is advisory.
 - Journal cleanup uses a fixed `pkexec /usr/bin/journalctl --vacuum-size=50M`
   command only after explicit confirmation; PolicyKit handles authentication.
   It does not use `sudo` or remove arbitrary journal files.
@@ -283,6 +293,7 @@ The backend can be tested without deleting anything:
 
 ```bash
 bash scripts/cleaner-backend.sh scan pacman v1 example-scan
+bash scripts/cleaner-backend.sh scan pacman v1 example-scan 2
 bash scripts/cleaner-backend.sh scan journal v1 example-scan
 bash scripts/cleaner-backend.sh scan trash v1 example-scan
 bash scripts/cleaner-backend.sh scan cache v1 example-scan
@@ -305,8 +316,9 @@ that cannot be transported safely are refused, and external command output
 is bounded. Trash and cache Scan return up to 32 top-level entries per internal batch. The
 per-tree verification bound still applies to each individual Trash directory.
 Journal and Pacman take only `v1` and a request ID, with no path
-list or command arguments. Their outcome describes whether the policy ran,
-not a set of removed files.
+list or command arguments. Pacman may add one retention count from one to
+five; the helper accepts only the same range. Their outcome describes whether
+the policy ran, not a set of removed files.
 
 ## License
 

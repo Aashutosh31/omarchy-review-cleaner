@@ -5,6 +5,9 @@
 - Show pending scans per category and reuse completed results during navigation.
 - Support a Btrfs subvolume at the standard Pacman cache root with the revised
   optional helper. Nested mounts and custom paths remain unsupported.
+- Choose how many Pacman archive versions to keep (one to five, three by
+  default). The preview follows the choice, and the optional helper validates
+  it again before removing anything.
 - Browse Trash and cache inventories in continuous lists. Select individual
   entries, entire eligible cache groups, or all eligible entries in a category.
   A single confirmation runs large selections in bounded batches.

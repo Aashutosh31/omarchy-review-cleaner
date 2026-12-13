@@ -7,8 +7,8 @@ arch=('any')
 license=('MIT')
 depends=('bash' 'coreutils' 'findutils' 'pacman' 'pacman-contrib' 'polkit')
 source=('review-cleaner-pacman' 'org.omarchy.reviewcleaner.pacman.policy' 'LICENSE')
-sha256sums=('89aeddb94e0af3c1e93d0ed2c8c8d232f790b812d4c2fbcdde2ba039ff1416be'
-            '93543d89d89c8236816f1b637bd013dc0dcc6f2b2f22d4fc06498f1cf9d10a7d'
+sha256sums=('780567f0f658ad99ae87c91af9eae70d7cd1b2e0434ccf78be75b38bbee447be'
+            '0b8f026c07b4dfa62b35a7db8164412c59376dd265f8ac491e263336c986eb02'
             '0b33d509ee51352422a656cc00d231406158d193a029b9afa0dcf2ed9e40ad8d')
 
 package() {

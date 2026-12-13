@@ -11,6 +11,7 @@ Item {
   required property var entries
   required property var metadata
   required property real estimate
+  property int retention: 0
   property bool policy: category === "pacman" || category === "journal"
   property bool busy: false
   property bool waiting: false
@@ -21,6 +22,8 @@ Item {
   property int visibleEntries: 48
   readonly property var topics: Knowledge.reviewTopics(category, entries)
   readonly property var topic: Knowledge.topic(topics[topicIndex], metadata)
+  readonly property string retentionLabel: retention > 0
+    ? "Keep " + retention + (retention === 1 ? " version" : " versions") : ""
   signal cancelled()
   signal confirmed()
 
@@ -39,8 +42,12 @@ Item {
     StorageSummary {
       width: parent.width
       metrics: [{ label: review.policy ? "Execution mode" : "Selected estimate",
-        value: review.policy ? "Native cleanup policy" : Dashboard.bytes(review.estimate) }]
-      note: review.policy ? "The tool chooses what to remove when the policy runs."
+        value: review.policy ? (review.retentionLabel || "Native cleanup policy") : Dashboard.bytes(review.estimate) }]
+      note: review.policy ? (review.retention > 0
+          ? "The helper rechecks the cache and keeps the newest " + review.retention
+            + (review.retention === 1 ? " archive version" : " archive versions")
+            + " per package and architecture when the policy runs."
+          : "The tool chooses what to remove when the policy runs.")
         : review.entries.length + (review.entries.length === 1 ? " reviewed entry" : " reviewed entries")
           + " · estimate, not measured reclaimed space"
     }

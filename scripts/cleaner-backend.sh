@@ -3,8 +3,8 @@
 #
 # Usage:
 #   cleaner-backend.sh scan  <trash|cache> v1 <request-id> [page]
-#   cleaner-backend.sh scan  <pacman|journal> v1 <request-id>
-#   cleaner-backend.sh clean <pacman|journal> v1 <request-id>
+#   cleaner-backend.sh <scan|clean> pacman v1 <request-id> [keep]
+#   cleaner-backend.sh <scan|clean> journal v1 <request-id>
 #   cleaner-backend.sh clean <trash|cache> v1 <request-id> <path> <size> <inode> <tree> [...]
 #
 # `scan` is read-only. It reports what a cleanup would remove.
@@ -60,9 +60,13 @@ readonly YAY_PACKAGE_DIR='^yay/[a-z0-9@_+][a-z0-9@._+-]*$'
 readonly PACMAN_HELPER=/usr/libexec/review-cleaner-pacman
 readonly PACMAN_PREVIEW="${BASH_SOURCE[0]%/*}/review-cleaner-pacman"
 readonly PACMAN_ACTION=/usr/share/polkit-1/actions/org.omarchy.reviewcleaner.pacman.policy
+# The widget chooses how many archive versions to keep; the privileged helper
+# validates the same range again before it changes the native policy.
+readonly PACMAN_MAX_RETENTION=5
 # Do not silently fall back to generic pkexec when the reviewed action is absent.
-readonly PACMAN_ACTION_SHA=93543d89d89c8236816f1b637bd013dc0dcc6f2b2f22d4fc06498f1cf9d10a7d
-readonly PACMAN_HELPER_SHA=89aeddb94e0af3c1e93d0ed2c8c8d232f790b812d4c2fbcdde2ba039ff1416be
+readonly PACMAN_ACTION_SHA=0b8f026c07b4dfa62b35a7db8164412c59376dd265f8ac491e263336c986eb02
+readonly PACMAN_HELPER_SHA=780567f0f658ad99ae87c91af9eae70d7cd1b2e0434ccf78be75b38bbee447be
+readonly PACMAN_LEGACY_ACTION_SHA=93543d89d89c8236816f1b637bd013dc0dcc6f2b2f22d4fc06498f1cf9d10a7d
 readonly PACMAN_LEGACY_SHA=67cc58de25604383406b7e962ba92710dd810908a1dc614aa034f753d41d9b86
 # A reviewed list larger than this is almost certainly a mistake or an attempt
 # to overflow the argument vector; refuse it rather than deleting at scale.
@@ -74,13 +78,17 @@ readonly SCAN_PAGE_SIZE=32 MAX_LIST_BYTES=16777216
 TOTAL=0
 ITEMS_JSON=""
 ITEM_MEMBERS=""
+retention=3
+pacman_helper_state=""
 declare -A counts=([removed]=0 [skipped]=0 [partial]=0 [failed]=0 [uncertain]=0)
 
 usage() {
   cat >&2 <<'EOF'
 Usage: cleaner-backend.sh scan  <pacman|journal|trash|cache> v1 <request-id>
        cleaner-backend.sh scan <trash|cache> v1 <request-id> [page]
+       cleaner-backend.sh scan <pacman> v1 <request-id> [1-5]
        cleaner-backend.sh clean <pacman|journal> v1 <request-id>
+       cleaner-backend.sh clean <pacman> v1 <request-id> [1-5]
        cleaner-backend.sh clean <trash|cache> v1 <request-id> <path> <size> <inode> <tree> [...]
 EOF
 }
@@ -482,7 +490,8 @@ journal_total_bytes() {
 }
 
 trusted_pacman_helper() {
-  local records type owner permissions links digest mounts index=0
+  local records type owner permissions links digest action_digest mounts index=0
+  pacman_helper_state=""
   records=$(/usr/bin/stat --printf='%F:%u:%a:%h\n' -- / /usr /usr/libexec /usr/share \
     /usr/share/polkit-1 /usr/share/polkit-1/actions "$PACMAN_HELPER" "$PACMAN_ACTION" 2>/dev/null) ||
     return 1
@@ -496,18 +505,27 @@ trusted_pacman_helper() {
     fi
     index=$((index + 1))
   done <<< "$records"
-  [[ -x "$PACMAN_HELPER" &&
-     $(/usr/bin/sha256sum < "$PACMAN_ACTION") == "$PACMAN_ACTION_SHA "* ]] || return 1
+  [[ -x "$PACMAN_HELPER" ]] || return 1
+  action_digest=$(/usr/bin/sha256sum < "$PACMAN_ACTION") || return 1
   digest=$(/usr/bin/sha256sum < "$PACMAN_HELPER") || return 1
-  if [[ "$digest" == "$PACMAN_HELPER_SHA "* ]]; then return 0; fi
-  [[ "$digest" == "$PACMAN_LEGACY_SHA "* ]] && read_mount_table mounts || return 1
-  # The already-published helper deliberately refuses mounted caches.
-  awk '$5 ~ /^\/var\/(cache|lib)\/pacman(\/|$)/ { found=1 } END { exit found }' <<< "$mounts"
+  if [[ "$digest" == "$PACMAN_HELPER_SHA "* && "$action_digest" == "$PACMAN_ACTION_SHA "* ]]; then
+    pacman_helper_state=current
+    return 0
+  fi
+  [[ "$digest" == "$PACMAN_LEGACY_SHA "* && "$action_digest" == "$PACMAN_LEGACY_ACTION_SHA "* ]] &&
+    read_mount_table mounts || return 1
+  # The already-published helper deliberately refuses mounted caches, and it
+  # has a fixed three-version policy with no retention argument.
+  awk '$5 ~ /^\/var\/(cache|lib)\/pacman(\/|$)/ { found=1 } END { exit found }' <<< "$mounts" ||
+    return 1
+  pacman_helper_state=legacy
 }
 
 emit_policy_scan() {
-  printf '{"protocol_version":1,"request_id":"%s","operation":"scan","category":"%s","mode":"policy","completeness":"complete","policy_ready":%s,"reason_code":"%s","visible_usage_bytes":%s,"candidate_count":%d,"preview_bytes":%s,"size_bytes":0,"items":[%s]}\n' \
+  printf '{"protocol_version":1,"request_id":"%s","operation":"scan","category":"%s","mode":"policy","completeness":"complete","policy_ready":%s,"reason_code":"%s","visible_usage_bytes":%s,"candidate_count":%d,"preview_bytes":%s,"size_bytes":0,"items":[%s]' \
     "$request_id" "$category" "$1" "$2" "${3:-null}" "${4:-0}" "${5:-null}" "$ITEMS_JSON"
+  if [[ "$category" == pacman ]]; then printf ',"retention_keep":%d' "$retention"; fi
+  printf '}\n'
 }
 
 scan_pacman() {
@@ -524,7 +542,7 @@ scan_pacman() {
     report_boundary_refusal scratch_unavailable
     return 1
   fi
-  if ! bounded_output "$limit" 60 /usr/bin/bash "$PACMAN_PREVIEW" preview > "$workdir/records"; then
+  if ! bounded_output "$limit" 60 /usr/bin/bash "$PACMAN_PREVIEW" preview "$retention" > "$workdir/records"; then
     IFS= read -r reason < "$workdir/records" || reason=preview_unverifiable
     case "$reason" in
       unsupported_configuration|unsupported_paccache|transaction_busy|configuration_changed|scratch_unavailable) ;;
@@ -566,6 +584,9 @@ scan_pacman() {
     reason=helper_unavailable
     if [[ -x /usr/bin/pkexec ]] && trusted_pacman_helper; then
       ready=true reason=ready
+      if [[ "$pacman_helper_state" == legacy && "$retention" != 3 ]]; then
+        ready=false reason=helper_outdated
+      fi
     fi
   fi
   local preview=null
@@ -1389,8 +1410,10 @@ clean_reviewed() {
 }
 
 emit_policy_cleanup() {
-  printf '{"protocol_version":1,"request_id":"%s","operation":"clean","category":"%s","mode":"policy","status":"%s","reason_code":"%s","visible_before_bytes":%s,"visible_after_bytes":%s,"measured_delta_bytes":null}\n' \
+  printf '{"protocol_version":1,"request_id":"%s","operation":"clean","category":"%s","mode":"policy","status":"%s","reason_code":"%s","visible_before_bytes":%s,"visible_after_bytes":%s,"measured_delta_bytes":null' \
     "$request_id" "$category" "$1" "$2" "${3:-null}" "${4:-null}"
+  if [[ "$category" == pacman ]]; then printf ',"retention_keep":%d' "$retention"; fi
+  printf '}\n'
 }
 
 clean_policy() {
@@ -1412,12 +1435,21 @@ clean_policy() {
       emit_policy_cleanup refused helper_unavailable
       return 1
     fi
+    if [[ "$pacman_helper_state" == legacy && "$retention" != 3 ]]; then
+      # The published 2.0.0 helper has a fixed three-version policy.
+      emit_policy_cleanup refused helper_outdated
+      return 1
+    fi
     if ! output=$(bounded_output 1024 8 /usr/bin/bash -p "$PACMAN_HELPER" check-version) ||
        [[ "$output" != supported ]]; then
       emit_policy_cleanup refused unsupported_paccache
       return 1
     fi
-    command=("$PACMAN_HELPER" prune)
+    if [[ "$pacman_helper_state" == legacy ]]; then
+      command=("$PACMAN_HELPER" prune)
+    else
+      command=("$PACMAN_HELPER" prune "$retention")
+    fi
   fi
   output=$(bounded_interactive_output "$MAX_EXTERNAL_BYTES" 240 /usr/bin/pkexec "${command[@]}") || rc=$?
   status=uncertain reason=execution_unconfirmed
@@ -1472,6 +1504,11 @@ case "$mode:$category" in
     if [[ "$mode" == scan && ( "$category" == trash || "$category" == cache ) ]] &&
        (( $# == 3 )) && [[ "$3" =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
       page=$3
+      set -- "$1" "$2"
+    fi
+    if [[ "$category" == pacman ]] && (( $# == 3 )) &&
+       [[ "$3" =~ ^[1-9]$ ]] && (( $3 <= PACMAN_MAX_RETENTION )); then
+      retention=$3
       set -- "$1" "$2"
     fi
     if [[ "${1:-}" != v1 || -z "$request_id" ]] ||

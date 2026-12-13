@@ -1,6 +1,8 @@
 #!/usr/bin/bash -p
 # The root entry point must be installed as /usr/libexec/review-cleaner-pacman
 # by an administrator. Never invoke the plugin checkout with pkexec.
+# Usage: review-cleaner-pacman prune|preview [1-5]
+# check-version takes no retention count.
 set -u -o pipefail
 export LC_ALL=C PATH=/usr/bin
 unset BASH_ENV ENV LIBRARY CDPATH
@@ -8,9 +10,8 @@ umask 077
 
 readonly cache=/var/cache/pacman/pkg db=/var/lib/pacman
 readonly config=/etc/pacman.conf lock=/var/lib/pacman/db.lck
-readonly bytes_limit=2097152 count_limit=8192
+readonly bytes_limit=2097152 count_limit=8192 max_retention=5
 readonly -a roots=(/ /var /var/cache /var/cache/pacman "$cache" /var/lib "$db" /etc "$config")
-readonly -a policy=(--keep 3 --cachedir "$cache" --nocolor)
 declare -A archives=() versions=() candidates=() archive_groups=() archive_versions=()
 
 finish() {
@@ -149,7 +150,7 @@ retention_verified() {
     [[ -z "${candidates[$path]-}" ]] || continue
     group=${archive_groups[$path]}
     [[ -n "${newest_pruned[$group]-}" ]] || continue
-    (( ${retained_count[$group]:-0} < 3 )) || continue
+    (( ${retained_count[$group]:-0} < keep )) || continue
     version=${archive_versions[$path]}
     comparison=$(/usr/bin/vercmp "$version" "${newest_pruned[$group]}") || return 1
     [[ "$comparison" == 1 ]] || continue
@@ -162,7 +163,7 @@ retention_verified() {
     retained_count["$group"]=$(( ${retained_count[$group]:-0} + 1 ))
   done
   for group in "${!newest_pruned[@]}"; do
-    (( ${retained_count[$group]:-0} >= 3 )) || return 1
+    (( ${retained_count[$group]:-0} >= keep )) || return 1
   done
 }
 
@@ -214,18 +215,27 @@ cleanup() {
   /usr/bin/rmdir -- "$scratch" 2>/dev/null || :
 }
 
-[[ $# == 1 ]] || finish invalid_request
+[[ $# == 1 || $# == 2 ]] || finish invalid_request
 operation=$1
 case "$operation:$EUID" in
   prune:0) ;;
   check-version:0) finish invalid_request ;;
   check-version:*)
+    (( $# == 1 )) || finish invalid_request
     supported_paccache || finish unsupported_paccache
     finish supported 0 ;;
   preview:0) finish invalid_request ;;
   preview:*) ;;
   *) finish invalid_request ;;
 esac
+# The retention count is the only caller-supplied value. Validate it here
+# instead of trusting the widget, then fix the rest of the native policy.
+keep=3
+if (( $# == 2 )); then
+  keep=$2
+  [[ "$keep" =~ ^[1-9]$ ]] && (( keep <= max_retention )) || finish invalid_request
+fi
+policy=(--keep "$keep" --cachedir "$cache" --nocolor)
 
 identity=$(root_records) && configured_policy || finish unsupported_configuration
 mounts=$(mount_table) || finish unsupported_configuration
@@ -292,7 +302,8 @@ done
 [[ $(root_records) == "$identity" && $(mount_table) == "$mounts" ]] && owns_lock ||
   finish configuration_changed
 
-# No argv from the plugin affects the privileged command.
+# Only the validated retention count and the operation name reach the native
+# command; the plugin cannot add paccache arguments or paths.
 /usr/bin/timeout -k 1 90 /usr/bin/paccache --remove "${policy[@]}" >/dev/null 2>&1 ||
   finish cleanup_uncertain
 [[ $(root_records) == "$identity" && $(mount_table) == "$mounts" ]] &&

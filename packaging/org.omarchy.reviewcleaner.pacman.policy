@@ -4,7 +4,7 @@
 <policyconfig>
   <action id="org.omarchy.reviewcleaner.pacman.prune">
     <description>Prune the standard Pacman package cache</description>
-    <message>Authentication is required to prune the standard Pacman package cache, retaining three archive versions per package and architecture.</message>
+    <message>Authentication is required to prune the standard Pacman package cache, keeping the selected number of archive versions per package and architecture.</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>

@@ -7,13 +7,14 @@ Cache, Yay, Mise and Journal do not use this package.
 
 The helper requires Pacman's standard root, cache and database paths. The
 `2.0.1-1` helper supports a single Btrfs subvolume mounted at
-`/var/cache/pacman/pkg`. It checks the subvolume root and mount table,
+`/var/cache/pacman/pkg` and the widget's retention choice. It checks the
+subvolume root and mount table, validates the retention count again,
 requires every candidate to be on the cache device, and rejects nested mounts,
 stacked mounts, other dedicated cache mounts, and database mounts.
 
 ## Build and install on Arch
 
-From the trusted **v2.0.0** source checkout, stage the recipe and its local
+From the trusted **v2.0.1** source checkout, stage the recipe and its local
 inputs in a clean directory and build as your regular user:
 
 ```bash
@@ -43,8 +44,9 @@ sudo pacman -R omarchy-review-cleaner-pacman
 ## Package and authorization contract
 
 The plugin checks the exact helper and action contents. The published
-`2.0.0-1` package still works for an unmounted standard cache and database,
-but must be upgraded for the Btrfs layout. The package owns these two runtime
+`2.0.0-1` package still works for an unmounted standard cache and database
+with its fixed three-version retention, but must be upgraded for the Btrfs
+layout or any other retention choice. The package owns these two runtime
 paths; do not run the helper from a plugin checkout as root:
 
 | Path | Owner and mode |
@@ -54,8 +56,10 @@ paths; do not run the helper from a plugin checkout as root:
 
 The action is `org.omarchy.reviewcleaner.pacman.prune`. It matches only
 `pkexec /usr/libexec/review-cleaner-pacman prune`; an active local session
-must obtain administrator approval, without retaining it. The helper refuses
-other privileged arguments, custom Pacman paths, and versions other than
+must obtain administrator approval, without retaining it. The helper accepts
+only that operation and one optional retention count from one to five, which
+it validates again before changing the native policy. It refuses other
+privileged arguments, custom Pacman paths, and versions other than
 paccache `1.13.1`. The package depends on unversioned `pacman-contrib` so Arch
 can upgrade it normally. The plugin checks ownership, mode, file type, and the
 hashes of **both** artifacts before offering Pacman cleanup or dispatching

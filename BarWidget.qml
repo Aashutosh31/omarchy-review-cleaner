@@ -18,6 +18,8 @@ BarWidget {
   readonly property int maxCleanupCommandBytes: 65536
   readonly property real maximumScanAge: 5 * 60 * 1000
   readonly property bool developmentPreview: false
+  // Retention choices beyond this range are not accepted by the helper either.
+  readonly property var retentionOptions: [1, 2, 3, 4, 5]
 
   property bool popupOpen: false
   readonly property bool opened: popupOpen
@@ -32,6 +34,8 @@ BarWidget {
   property int scanAttempt: 0
   property var pageRequest: null
   property int scanPage: 0
+  // The requested Pacman retention. Three versions is the recommended default.
+  property int retentionKeep: 3
   property var bulkSelection: null
   property string listingNotice: ""
   property int visibleLimit: 48
@@ -73,7 +77,8 @@ BarWidget {
   readonly property bool reviewExpired: !!review && now - review.scannedAt >= maximumScanAge
   readonly property bool canReview: !!destination && !!currentScan && !bulkSelection && !scanningDestination
     && !cleaning && !cleanProcess.running && !scanError && !scanStale && !listingNotice
-    && (policyTab ? !!currentScan && (developmentPreview || currentScan.policy_ready) : selectedItems.length > 0)
+    && (policyTab ? !!currentScan && currentScan.retentionKeep === (categoryKey === "pacman" ? retentionKeep : 0)
+      && (developmentPreview || currentScan.policy_ready) : selectedItems.length > 0)
   readonly property var scanCacheKnowledge: scans.cache ? scans.cache.metadata : {}
   readonly property var sharedCacheKnowledge: {
     var local = {}
@@ -210,9 +215,21 @@ BarWidget {
       backendPath, "scan", category, "v1", scanRequestId]
     if (category === "trash" || category === "cache") command.push(String(page || 0))
     if (category === "cache") command.push(key === "cache" ? "user" : key)
+    if (category === "pacman") command.push(String(retentionKeep))
     scanProcess.command = command
     scanLaunchTimeout.start()
     scanProcess.running = true
+  }
+
+  function selectRetention(value) {
+    if (value === retentionKeep || retentionOptions.indexOf(value) === -1 ||
+        scanningDestination || cleaning || confirmOpen || cleanupResult) return
+    retentionKeep = value
+    // The preview is only meaningful for the chosen policy, so discard the old
+    // count and rescan before the review can be opened.
+    invalidate("pacman")
+    selectedPaths = []
+    maybeScan()
   }
 
   function requestMore() {
@@ -326,6 +343,9 @@ BarWidget {
           || !(parsed.visible_usage_bytes === null || (Number.isSafeInteger(parsed.visible_usage_bytes)
             && parsed.visible_usage_bytes >= 0)))))
       throw new Error("Invalid scan")
+    if (category === "pacman" && (retentionOptions.indexOf(parsed.retention_keep) === -1
+        || parsed.retention_keep !== retentionKeep))
+      throw new Error("Invalid retention policy")
     var items = []
     var seen = Object.create(null)
     function append(item, type, eligibility, reason, excluded, container) {
@@ -370,6 +390,7 @@ BarWidget {
       policy_ready: parsed.policy_ready === true, reason_code: parsed.reason_code || "",
       visible_usage_bytes: policy ? parsed.visible_usage_bytes : null,
       candidate_count: policy ? parsed.candidate_count : 0,
+      retentionKeep: category === "pacman" ? parsed.retention_keep : 0,
       previewBytes: Dashboard.validBytes(parsed.preview_bytes),
       discovered: Dashboard.validBytes(parsed.discovered_bytes),
       cacheUsage: parsed.cache_usage || null,
@@ -474,11 +495,13 @@ BarWidget {
     if (key === "journal") return result.policy_ready
       ? "50 MiB archive policy · active logs kept" : "Journal cleanup unavailable"
     if (key === "pacman") {
+      if (result.reason_code === "helper_outdated") return "Update the helper to change retention"
       if (result.reason_code === "no_candidates") return "No older archives qualify · archives kept"
       if (result.candidate_count > 0) {
         var amount = result.previewBytes === null ? result.candidate_count + " entries"
           : Dashboard.bytes(result.previewBytes)
-        return amount + " in policy preview" + (result.policy_ready ? "" : " · preview only")
+        return amount + " in policy preview · keep " + result.retentionKeep
+          + (result.policy_ready ? "" : " · preview only")
       }
       return "Policy preview unavailable"
     }
@@ -496,6 +519,7 @@ BarWidget {
     review = Object.freeze({
       category: categoryKey, destination: destinationKey, size: policyTab ? 0 : selectedSize,
       scannedAt: currentScan.scannedAt,
+      retention: categoryKey === "pacman" ? retentionKeep : 0,
       items: Object.freeze(policyTab ? [] : selectedItems.slice())
     })
     Qt.callLater(reviewScreen.forceActiveFocus)
@@ -514,6 +538,8 @@ BarWidget {
     if (scanning || scanProcess.running || cleaning || cleanProcess.running ||
         !review || review.destination !== destinationKey || reviewExpired) return
     if (!policyTab && !review.items.length) return
+    // The policy preview and the confirmed cleanup must name the same policy.
+    if (review.category === "pacman" && review.retention !== retentionKeep) return
     if (review.category === "cache") {
       // Process eligible build logs before their matching package archives.
       var order = review.items.slice().sort(function(left, right) {
@@ -532,6 +558,7 @@ BarWidget {
   function startCleanBatch() {
     cleanRequestId = "clean-" + (++requestSerial)
     var args = ["bash", backendPath, "clean", review.category, "v1", cleanRequestId]
+    if (review.category === "pacman") args.push(String(review.retention))
     var commandBytes = args.join("").length + args.length
     var batch = []
     while (cleanOffset + batch.length < review.items.length && batch.length < 32) {
@@ -564,6 +591,9 @@ BarWidget {
     if (category === "pacman" || category === "journal") {
       if (result.mode !== "policy" || result.measured_delta_bytes !== null)
         throw new Error("Invalid policy outcome")
+      // Even a refusal must not be attributed to a different retention policy.
+      if (category === "pacman" && (!review || result.retention_keep !== review.retention))
+        throw new Error("Mismatched retention policy")
       if (exitCode !== 0 && result.status === "refused")
         return { status: "refused", message: Knowledge.reason(result.reason_code) }
       if (exitCode === 0 && result.status === "skipped" && result.reason_code === "no_candidates")
@@ -740,6 +770,7 @@ BarWidget {
   }
   Process {
     id: cleanProcess
+    objectName: "cleanProcess"
     stdout: StdioCollector { id: cleanOut; waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
     onStarted: cleanLaunchTimeout.stop()
@@ -813,8 +844,9 @@ BarWidget {
             width: parent.width
             text: root.cleaning ? (root.policyTab ? "Running policy · authorization may be required" : "Cleanup is running…")
               : root.scanningDestination ? (root.scanCategory === root.destinationKey ? "Scanning…" : "Waiting to scan…")
-              : root.confirmOpen ? root.destination.label
-              : root.cleanupResult ? root.destination.label : root.destination ? root.destination.subtitle : "Understand. Review. Clean."
+              : root.confirmOpen ? (root.destination ? root.destination.label : "Cleanup review")
+              : root.cleanupResult ? (root.destination ? root.destination.label : "Cleanup result")
+              : root.destination ? root.destination.subtitle : "Understand. Review. Clean."
             subdued: true
           }
           DashboardText {
@@ -899,9 +931,44 @@ BarWidget {
                  value: root.destination ? Dashboard.bytes(Dashboard.estimate(root.destinationKey, root.freshScans)) : "Unavailable" },
                { label: "Selected estimate", value: Dashboard.bytes(root.selectedSize) }]
           note: root.policyTab ? (root.categoryKey === "journal" ? "50 MiB policy · no exact deletion list"
-            : "Keep three versions · advisory preview: " + (root.currentScan && root.policyReason !== "unsupported_configuration"
+            : "Keep " + root.retentionKeep + " versions · advisory preview: " + (root.currentScan && root.policyReason !== "unsupported_configuration"
               ? root.currentScan.candidate_count + " entries · " + Dashboard.bytes(root.currentScan.previewBytes) : "Unavailable"))
             : root.currentScan ? root.statusFor(root.destinationKey) : ""
+        }
+        Column {
+          width: parent.width
+          spacing: Style.space(4)
+          visible: root.categoryKey === "pacman"
+          DashboardText {
+            width: parent.width
+            text: "Versions to keep per package and architecture"
+            font.bold: true
+          }
+          Flow {
+            width: parent.width
+            spacing: Style.space(4)
+            Repeater {
+              model: root.retentionOptions
+              Button {
+                required property int modelData
+                objectName: "retentionKeep" + modelData
+                text: String(modelData)
+                selected: root.retentionKeep === modelData
+                enabled: !root.scanningDestination && !root.cleaning && !root.confirmOpen
+                focusable: true
+                fontSize: Style.font.caption
+                onClicked: root.selectRetention(modelData)
+              }
+            }
+          }
+          DashboardText {
+            width: parent.width
+            text: root.retentionKeep === 3
+              ? "Three versions is recommended. The helper rechecks this limit before removal."
+              : "The helper rechecks the selected limit before removal. Three versions is recommended."
+            subdued: true
+            font.pixelSize: Style.font.caption
+          }
         }
         DashboardText {
           width: parent.width
@@ -1087,6 +1154,7 @@ BarWidget {
         text: {
           if (root.categoryKey === "pacman" && !root.developmentPreview) {
             if (root.policyReason === "helper_unavailable") return "Optional Pacman helper required"
+            if (root.policyReason === "helper_outdated") return "Update the Pacman helper for this retention"
             if (root.policyReason === "no_candidates") return "No older archives to review"
             if (root.policyReason === "unsupported_configuration") return "Pacman cache layout unsupported"
           }
@@ -1116,6 +1184,7 @@ BarWidget {
           category: root.review ? root.review.category : ""
           entries: root.reviewItems
           estimate: root.reviewSize
+          retention: root.review ? root.review.retention : 0
           metadata: root.sharedCacheKnowledge
           readOnly: root.developmentPreview
           busy: root.cleaning

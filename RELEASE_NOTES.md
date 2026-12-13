@@ -3,8 +3,11 @@
 This hotfix makes large Trash and supported cache inventories reviewable in
 continuous lists, separates discovered and reviewed storage estimates, and adds verified
 Mesa multi-file shader cache cleanup. Completed category scans stay available
-while other scans finish. The revised optional Pacman helper supports the
-standard Btrfs package-cache subvolume. See the [changelog](CHANGELOG.md).
+while other scans finish. Pacman lets you choose how many archive versions to
+keep, three by default, and previews that policy before confirmation. The
+revised optional Pacman helper supports the standard Btrfs package-cache
+subvolume and validates the retention choice again. See the
+[changelog](CHANGELOG.md).
 
 ## v2.0.0
 
@@ -19,7 +22,7 @@ review step, and offline explanations of what each cleanup can remove.
 | Yay package archives | Verified older unsigned build archives; at least three newer versions are kept |
 | Yay build logs | Verified rotated logs; active and tracked logs are kept |
 | Mise version lists | Verified stale Node and Python version metadata; installed tools are kept |
-| Pacman package cache | Standard system cache, three newest versions per package and architecture; requires the optional helper and administrator approval |
+| Pacman package cache | Standard system cache, selected number of newest versions per package and architecture (default three); requires the optional helper and administrator approval |
 | System Journal | Native 50 MiB archive policy with administrator approval; active journals are kept |
 
 The widget installs without elevated access. Pacman stays in preview-only mode
