@@ -2,7 +2,8 @@
 # Review Cleaner backend.
 #
 # Usage:
-#   cleaner-backend.sh scan  <trash|cache> v1 <request-id> [page]
+#   cleaner-backend.sh scan trash v1 <request-id> [page [all]]
+#   cleaner-backend.sh scan cache v1 <request-id> [page [user|yay|mise [all]]]
 #   cleaner-backend.sh <scan|clean> pacman v1 <request-id> [keep]
 #   cleaner-backend.sh <scan|clean> journal v1 <request-id>
 #   cleaner-backend.sh clean <trash|cache> v1 <request-id> <path> <size> <inode> <tree> [...]
@@ -49,6 +50,12 @@ readonly TRASH_FILES="$HOME_DIR/.local/share/Trash/files"
 readonly TRASH_INFO="$HOME_DIR/.local/share/Trash/info"
 readonly CACHE_ROOT="$HOME_DIR/.cache"
 readonly CACHE_FORMAT="${BASH_SOURCE[0]%/*}/cache-format.py"
+readonly BROWSER_CACHE_PARENTS='((google-chrome|google-chrome-beta|chromium|BraveSoftware/Brave-Browser|microsoft-edge|vivaldi)(/(Default|Profile [0-9]+|Guest Profile|System Profile))?|Codex(/(Default(/Partitions(/codex-browser-app)?)?|codex-browser-app))?)'
+readonly APP_CACHE_PARENTS="($BROWSER_CACHE_PARENTS|BraveSoftware|mozilla(/firefox(/[a-zA-Z0-9][a-zA-Z0-9._ -]*)?)?|pip)"
+readonly MISE_CACHE_PATHS='mise/(downloads-cas|(node|python|java|github)/((remote_versions|precompiled|java_metadata_ga)-[0-9a-f]{32}|attestations-[0-9a-f]+-[0-9a-f]{32})\.msgpack\.z)'
+readonly YAY_CACHE_OUTPUTS='yay/[a-z0-9@+_-][a-z0-9@._+-]*/([a-z0-9@._+:-]+\.pkg\.tar\.(zst|xz|gz)(\.sig)?|[a-zA-Z0-9@._+:-]+\.(log|log\.[0-9]+))'
+readonly APP_CACHE_PATHS="($BROWSER_CACHE_PARENTS/(Cache|Code Cache|GPUCache|DawnGraphiteCache|DawnWebGPUCache|GrShaderCache|ShaderCache)|mozilla/firefox/[a-zA-Z0-9][a-zA-Z0-9._ -]*/(cache2|startupCache|thumbnails)|pip/(http-v2|wheels)|thumbnails/(normal|large|x-large|xx-large)|mesa_shader_cache|$MISE_CACHE_PATHS|$YAY_CACHE_OUTPUTS)"
+readonly APP_CACHE_WALK="($APP_CACHE_PARENTS|thumbnails|mise(/(node|python|java|github))?|yay(/[a-z0-9@+_-][a-z0-9@._+-]*)?)"
 declare -Ar CACHE_GROUPS=(
   [thumbnails/normal]=thumbnails [thumbnails/large]=thumbnails
   [thumbnails/x-large]=thumbnails [thumbnails/xx-large]=thumbnails
@@ -73,7 +80,7 @@ readonly PACMAN_LEGACY_SHA=67cc58de25604383406b7e962ba92710dd810908a1dc614aa034f
 readonly MAX_REVIEWED_ITEMS=128 MAX_REQUEST_BYTES=65536 MAX_PATH_BYTES=1024
 readonly MAX_TREE_ENTRIES=2048 MAX_TREE_PATH_BYTES=1048576 MAX_EXTERNAL_BYTES=131072
 readonly MAX_MOUNT_BYTES=1048576
-readonly SCAN_PAGE_SIZE=32 MAX_LIST_BYTES=16777216
+readonly SCAN_PAGE_SIZE=32 MAX_BULK_SCAN_ITEMS=32768 MAX_LIST_BYTES=16777216
 
 TOTAL=0
 ITEMS_JSON=""
@@ -174,7 +181,7 @@ add_item() {
   local reason=${6:-report_only}
   local cache_type=${7:-}
   local excluded_size=${8:-null}
-  displayable_path "$path" || return 0
+  if [[ "${9:-}" != true ]]; then displayable_path "$path" || return 0; fi
   [[ "$size" == null || "$size" =~ ^(0|[1-9][0-9]{0,14})$ ]] || return 0
   if [[ ! "$tree" =~ ^[0-9a-f]{64}$ ]]; then
     tree=""
@@ -610,6 +617,9 @@ scan_reviewed() {
   local has_more=false discovered=null unlisted=0 first=$((page * SCAN_PAGE_SIZE))
   local cache_usage=null inventory=""
   local tree_reason tree_size tree_ino tree_token eligibility
+  local finish=$((first + SCAN_PAGE_SIZE)) batch_parent="" batch_type="" parent
+  local -a batch=()
+  if [[ "$bulk_scan" == true ]]; then finish=$MAX_BULK_SCAN_ITEMS; fi
   local -A manifest_dirs
   if ! capture_boundary; then
     if [[ "$BOUNDARY_REASON" == unsafe_root ]] && category_is_absent; then
@@ -631,6 +641,10 @@ scan_reviewed() {
     report_boundary_refusal scratch_unavailable
     return 1
   fi
+  if [[ "$category" == cache && "$scope" != all && "$bulk_scan" == true && "$page" == 0 ]]; then
+    scan_user_cache
+    return
+  fi
   if ! { if [[ "$category" == cache ]]; then cache_scan_paths
          else timeout -k 1 10 find "$CATEGORY_ROOT" -mindepth 1 -maxdepth 1 -print0
          fi; } 2>/dev/null | head -c "$((MAX_LIST_BYTES + 1))" > "$workdir/paths" ||
@@ -645,7 +659,9 @@ scan_reviewed() {
   inventory=$(sha256sum < "$workdir/paths") || return 1
   inventory=${inventory%% *}
   # Advisory accounting only. This never establishes deletion eligibility.
-  if [[ "$category" == trash ]]; then
+  if [[ "$bulk_scan" == true && "$page" != 0 ]]; then
+    : # The caller already has the usage estimate from page zero.
+  elif [[ "$category" == trash ]]; then
     discovered=$(discovered_size "$CATEGORY_ROOT") || discovered=null
   elif [[ "$scope" == all || "$scope" == user ]]; then
     cache_usage=$(discover_cache_usage) || cache_usage=null
@@ -654,9 +670,27 @@ scan_reviewed() {
     if [[ "$category" == cache ]]; then path=${path:1}; fi
     count=$((count + 1))
     (( count > first )) || continue
-    if (( count > first + SCAN_PAGE_SIZE )); then
+    if (( count > finish )); then
+      if [[ "$bulk_scan" == true ]]; then
+        report_boundary_refusal enumeration_failed
+        return 1
+      fi
       has_more=true
       break
+    fi
+    if [[ "$category" == cache && -x /usr/bin/python3 && -r "$CACHE_FORMAT" ]]; then
+      parent=${path%/*}
+      if [[ "$parent" != "$batch_parent" ]]; then
+        if (( ${#batch[@]} )); then scan_cache_leaves "$batch_type" "$batch_parent" "${batch[@]}" || return 1; fi
+        batch=()
+        batch_parent=$parent
+        batch_type=$(cache_group_type "${parent#"$CACHE_ROOT"/}")
+      fi
+      case "$batch_type" in
+        thumbnails|fontconfig|mesa|mise)
+          batch+=("$path")
+          continue ;;
+      esac
     fi
     if ! boundary_is_current; then
       scan_reason=root_changed
@@ -679,13 +713,96 @@ scan_reviewed() {
       tree_size=$(discovered_size "$path") || tree_size=null
       tree_ino=0 tree_token=""
     fi
-    add_item "$path" "$tree_size" "${tree_ino:-0}" "$tree_token" "$eligibility" "$tree_reason"
+    add_item "$path" "$tree_size" "${tree_ino:-0}" "$tree_token" "$eligibility" "$tree_reason" "" null true
   done < "$workdir/paths"
+  if (( ${#batch[@]} )); then scan_cache_leaves "$batch_type" "$batch_parent" "${batch[@]}" || return 1; fi
   if [[ -n "$scan_reason" ]] || ! boundary_is_current; then
     report_boundary_refusal "${scan_reason:-root_changed}"
     return 1
   fi
   emit_result "$category" "$TOTAL" "$ITEMS_JSON"
+}
+
+scan_user_cache() {
+  local refusal=""
+  cache_environment_supported || refusal=unsupported_cache_location
+  if [[ "$scope" == user ]]; then
+    cache_usage=$(discover_cache_usage) || cache_usage=null
+  else
+    : > "$workdir/approved"
+    if [[ "$scope" == mise ]] && ! MISE_CACHE_PRUNE_AGE= developer_layout_supported mise; then
+      refusal=unsupported_cache_location
+    fi
+  fi
+  if ! timeout -k 1 15 /usr/bin/python3 -I "$CACHE_FORMAT" scan-user "$CACHE_ROOT" \
+       "$BOUNDARY_RECORDS" "$HOME_DEVICE" "$refusal" "$MAX_BULK_SCAN_ITEMS" "$APP_CACHE_WALK" "$APP_CACHE_PATHS" "$scope" \
+       < "$workdir/approved" > "$workdir/records"; then
+    report_boundary_refusal enumeration_failed
+    return 1
+  fi
+  if ! boundary_is_current; then
+    report_boundary_refusal root_changed
+    return 1
+  fi
+  {
+    IFS=' ' read -r TOTAL unlisted
+    IFS= read -r ITEMS_JSON || :
+  } < "$workdir/records"
+  emit_result "$category" "$TOTAL" "$ITEMS_JSON"
+}
+
+scan_cache_leaves() {
+  local type=$1 container=$2 CATEGORY_ROOT=$2 size hidden rows status=0
+  local BOUNDARY_PATHS BOUNDARY_RECORDS BOUNDARY_REASON HOME_DEVICE MOUNT_SNAPSHOT
+  shift 2
+  if ! capture_boundary; then
+    report_boundary_refusal "$BOUNDARY_REASON"
+    return 1
+  fi
+  if ! boundary_is_current; then
+    report_boundary_refusal root_changed
+    return 1
+  fi
+  # Metadata comes from the same stat format used by Clean. One invocation
+  # supplies the whole folder batch, including the directory identity.
+  printf '%s\0' "$@" "$container" | stat_records > "$workdir/records" || status=$?
+  # xargs returns 123 when individual stat calls fail. The verifier still
+  # requires the final directory record and reports missing leaves as unlisted.
+  if (( status != 0 && status != 123 )); then
+    report_boundary_refusal enumeration_failed
+    return 1
+  fi
+  local reason="" kind owner permissions modes
+  if ! cache_environment_supported || ! developer_layout_supported "$type"; then
+    reason=unsupported_cache_location
+  elif [[ "$type" == mise ]] && ! mise_access_times_supported; then
+    reason=mise_atime_unavailable
+  else
+    modes=$(stat --printf='%F:%u:%a\n' -- "$CACHE_ROOT" "$container" 2>/dev/null) || reason=unsafe_cache_group
+    while IFS=: read -r kind owner permissions; do
+      if [[ "$kind" != directory || "$owner" != "$EUID" || ! "$permissions" =~ ^[0-7]{3,4}$ ]] ||
+         (( (8#$permissions & 022) != 0 )); then
+        reason=unsafe_cache_group
+        break
+      fi
+    done <<< "$modes"
+  fi
+  if ! timeout -k 1 25 /usr/bin/python3 -I "$CACHE_FORMAT" scan-leaves "$container" "$workdir" \
+       "$type" "$BOUNDARY_RECORDS" "$HOME_DEVICE" "$reason" "$#" < "$workdir/records" > "$workdir/approved"; then
+    report_boundary_refusal enumeration_failed
+    return 1
+  fi
+  if ! boundary_is_current; then
+    report_boundary_refusal root_changed
+    return 1
+  fi
+  {
+    IFS=' ' read -r size hidden
+    IFS= read -r rows || :
+  } < "$workdir/approved"
+  unlisted=$((unlisted + hidden))
+  TOTAL=$((TOTAL + size))
+  if [[ -n "$rows" ]]; then ITEMS_JSON+="${ITEMS_JSON:+,}$rows"; fi
 }
 
 cache_scan_paths() {
@@ -1285,7 +1402,8 @@ validate_review_request() {
     name=${path#"$CATEGORY_ROOT"/}
     if [[ "$name" == */* ]]; then
       [[ "$category" == cache &&
-         ( -n "$(cache_group_type "$name")" || -n "$(cache_leaf_type "$name")" ) ]] || return 2
+         ( "$name" =~ ^$APP_CACHE_PATHS$ || -n "$(cache_group_type "$name")" ||
+           -n "$(cache_leaf_type "$name")" ) ]] || return 2
     fi
     case "$name" in
       .|..)
@@ -1329,6 +1447,34 @@ emit_cleanup() {
 clean_cache_item() {
   local path=$1 cache_type cache_reason CATEGORY_ROOT=${1%/*}
   local BOUNDARY_PATHS BOUNDARY_RECORDS BOUNDARY_REASON HOME_DEVICE MOUNT_SNAPSHOT
+  if [[ "${path#"$CACHE_ROOT"/}" =~ ^$APP_CACHE_PATHS$ ]]; then
+    if ! cache_environment_supported ||
+       { [[ "$path" == "$CACHE_ROOT/mise/"* ]] && ! MISE_CACHE_PRUNE_AGE= developer_layout_supported mise; }; then
+      item_reason=unsupported_cache_location
+    elif ! capture_boundary; then
+      item_reason=$BOUNDARY_REASON
+    elif ! boundary_is_current; then
+      item_reason=root_changed
+    else
+      local result
+      if result=$(timeout -k 1 30 /usr/bin/python3 -I "$CACHE_FORMAT" clean-app \
+           "$CACHE_ROOT" "$path" "$HOME_DEVICE" "$APP_CACHE_PATHS" "$BOUNDARY_RECORDS" "$2" "$4" "$3" 2>/dev/null); then
+        IFS=' ' read -r item_status item_reason item_bytes <<< "$result"
+        if [[ "$item_reason" == snapshot_changed && ( "$path" == "$CACHE_ROOT/yay/"* ||
+                                                       "$path" == "$CACHE_ROOT/mise/"* ) ]]; then
+          cache_policy "${path#"$CACHE_ROOT"/}"
+          if [[ -n "$cache_type" ]]; then
+            # Older unscoped requests may carry a legacy file fingerprint.
+            item_reason=none
+            remove_reviewed_entry "$path" "$2" "$3" "$cache_type" "$4"
+          fi
+        fi
+      else
+        item_status=uncertain item_reason=entry_changed_or_removal_failed
+      fi
+    fi
+    return
+  fi
   cache_policy "${path#"$CACHE_ROOT"/}"
   if [[ -z "$cache_type" ]]; then
     item_reason=$cache_reason
@@ -1489,12 +1635,19 @@ category=$2
 shift 2
 page=0
 scope=all
+bulk_scan=false
 
 case "$mode:$category" in
   scan:trash|scan:cache|scan:pacman|scan:journal|clean:trash|clean:cache|clean:pacman|clean:journal)
     request_id=""
     if [[ "${2:-}" =~ ^[a-zA-Z0-9_-]{1,48}$ ]]; then
       request_id=$2
+    fi
+    if [[ "$mode" == scan ]] &&
+       { [[ "$category" == cache && $# == 5 && "$5" == all ]] ||
+         [[ "$category" == trash && $# == 4 && "$4" == all ]]; }; then
+      bulk_scan=true
+      set -- "${@:1:$#-1}"
     fi
     if [[ "$mode:$category" == scan:cache ]] && (( $# == 4 )) &&
        [[ "$4" == user || "$4" == yay || "$4" == mise ]]; then

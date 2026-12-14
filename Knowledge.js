@@ -52,13 +52,49 @@ var topics = {
     label: "User Cache", mode: "snapshot",
     contents: "Files applications keep to avoid repeating work.",
     purpose: "Cached data can make apps start faster or avoid another download.",
-    eligibility: "Only files that match a supported rule inside selected groups qualify. A folder name alone does not make its contents eligible.",
-    consequence: "Apps may need to fetch data or do work again. The effect depends on the cache type.",
+    eligibility: "Select individual cache entries or whole disposable cache folders, including browser disk and code caches, thumbnails and shaders.",
+    consequence: "Apps may need to fetch data or do work again. Cached pages and downloads may be unavailable offline.",
     protected: "Unknown files, app settings, credentials, protected desktop caches, and installed tools.",
     recovery: "Read the specific cache explanation to see what can be rebuilt and what cannot.",
     approach: "Start with one group you recognize. Leave unverified data alone.",
     paths: "~/.cache; custom cache roots are not eligible here.",
-    execution: "Verified files are rechecked against the review. The selected size is a logical byte estimate, not measured reclaimed space."
+    execution: "The selected files and folders are rechecked against the review before cleanup. The selected size is an estimate."
+  },
+  application: {
+    label: "Application Cache Folders", mode: "snapshot",
+    contents: "Disposable browser caches, thumbnails, shaders and Python package download caches.",
+    purpose: "Applications reuse these files to avoid downloading or generating them again.",
+    eligibility: "A selected folder includes its reviewed contents. App profiles and folders that cannot be safely reviewed are left in place.",
+    consequence: "Pages, previews and games may load more slowly. Cached offline content may be unavailable until it is downloaded again.",
+    protected: "Browser profiles, logins, preferences, installed apps and data outside the selected folders.",
+    recovery: "Applications generally recreate these folders as needed.",
+    approach: "Close the affected apps before cleaning. Keep browser caches if you rely on cached content offline.",
+    paths: "The exact cache folders are shown in the review.",
+    execution: "Checks the selected folder's metadata again and removes only unchanged entries. No cache content is decoded."
+  },
+  yayOutput: {
+    label: "Yay Build Output", mode: "snapshot",
+    contents: "Untracked package archives, signatures and build logs in Yay checkouts.",
+    purpose: "Keeping archives makes reinstalling or rolling back faster. Logs help diagnose build failures.",
+    eligibility: "Choose which generated packages and logs to remove, including recent ones.",
+    consequence: "Reinstalling or rolling back may need another build. Deleted logs cannot be recreated exactly.",
+    protected: "Installed packages, tracked files, source trees and local changes to source files.",
+    recovery: "Yay can rebuild packages when their sources are still available.",
+    approach: "Finish any active build first and keep copies you need offline.",
+    paths: "Generated output directly under ~/.cache/yay/<package>.",
+    execution: "Rechecks the file's identity and whether it is tracked before unlinking."
+  },
+  miseDownloads: {
+    label: "Mise Downloads and Metadata", mode: "snapshot",
+    contents: "Downloaded tool archives and generated version and registry metadata.",
+    purpose: "Local copies speed up reinstalling tools and looking up versions.",
+    eligibility: "Select downloads and known metadata without waiting for them to age.",
+    consequence: "Mise may need to download archives or refresh metadata again. Keep these caches if you need to work offline.",
+    protected: "Installed tools, project settings, task state, and active download bookkeeping.",
+    recovery: "Mise fetches fresh copies on demand.",
+    approach: "Finish any tool installation before cleaning.",
+    paths: "The download store and known metadata files under ~/.cache/mise.",
+    execution: "Compares selected paths with the reviewed filesystem snapshot before removal."
   },
   thumbnails: {
     mode: "snapshot", base: "thumbnails",
@@ -185,7 +221,8 @@ function topic(key, baseMetadata) {
 
 function cacheTopicKeys(type) {
   if (type === "yay") return ["yayArchives", "yayLogs"]
-  if (type === "thumbnails" || type === "fontconfig" || type === "mise" || type === "mesa") return [type]
+  if (type === "yayOutput" || type === "miseDownloads") return [type]
+  if (type === "thumbnails" || type === "fontconfig" || type === "mise" || type === "mesa" || type === "application") return [type]
   return ["unknown"]
 }
 

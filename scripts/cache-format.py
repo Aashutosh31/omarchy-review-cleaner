@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 
@@ -525,12 +526,399 @@ def approved(category, container, records, directory, scratch):
             sys.stdout.buffer.write(path + b"\0" + size + b"\0")
 
 
+def scan_leaves(container, directory, records, scratch, category, boundary, device, refusal, count):
+    """Review independent leaves using one manifest and an open parent directory."""
+    entries = {}
+    rows = []
+    hidden = count - (len(records) // 8 - 1)
+    if hidden < 0:
+        raise ValueError("unexpected cache manifest length")
+    reason = {"thumbnails": "thumbnail_unverified", "fontconfig": "fontconfig_unverified",
+              "mesa": "mesa_unverified", "mise": "mise_no_candidates"}[category]
+    for i in range(0, len(records) - 8, 8):
+        fields = records[i:i + 8]
+        kind, dev, ino, size, _, _, links, path = fields
+        parent, _, name = path.rpartition(b"/")
+        if parent != container or dev != device:
+            raise ValueError("unexpected cache path or device")
+        try:
+            text = path.decode("utf-8")
+        except UnicodeDecodeError:
+            hidden += 1
+            continue
+        if len(path) > 1024 or re.search(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]", text):
+            hidden += 1
+            continue
+        size_bytes = int(size)
+        row = {"path": text, "size": size_bytes if kind in {b"regular file", b"regular empty file",
+                                                           b"symbolic link"} and size_bytes < 10**15 else None,
+               "ino": "0", "tree": "", "eligibility": "inspect-only", "reason_code": refusal or reason,
+               "cache_type": category, "excluded_size_bytes": None}
+        rows.append(row)
+        if not refusal and kind == b"regular file" and links == b"1" and 0 < size_bytes <= MAX_FILE_BYTES:
+            entries[name] = (fields, row, (int(dev), int(ino), size_bytes, 1))
+
+    selected = {}
+    if category == "mise":
+        # Keep each native age check within the verifier's existing budget.
+        names = [name for name in entries if REMOTE_VERSIONS.fullmatch(name)]
+        for offset in range(0, len(names), 8):
+            chunk = {name: entries[name][2] for name in names[offset:offset + 8]}
+            try:
+                selected.update(mise_candidates(container, directory, chunk, scratch))
+            except (OSError, ValueError):
+                for name in chunk:
+                    entries[name][1]["reason_code"] = "developer_check_unavailable"
+    else:
+        pattern = {"thumbnails": THUMBNAIL_NAME, "fontconfig": FONTCONFIG_NAME, "mesa": MESA_NAME}[category]
+        side = THUMBNAIL_SIDE[os.fsdecode(container.rsplit(b"/", 1)[-1])] if category == "thumbnails" else None
+        for name, (_, row, expected) in entries.items():
+            if not pattern.fullmatch(name):
+                continue
+            try:
+                # The input and decode size are already capped per leaf.
+                if qualified(category, side, name, directory, expected, lambda _: None):
+                    selected[name] = 1
+            except (OSError, ValueError):
+                row["reason_code"] = "unverifiable_tree"
+
+    total = 0
+    for name, atime in selected.items():
+        fields, row, _ = entries[name]
+        mark_cache_candidate(row, fields, container, boundary, category, atime)
+        total += row["size"]
+    return total, hidden, rows
+
+
+def mark_cache_candidate(row, fields, container, boundary, category, atime=1):
+    digest = hashlib.sha256(b"\0".join(fields) + b"\0").hexdigest().encode()
+    metadata = f"{category}:{atime}".encode()
+    token = hashlib.sha256(b"\0".join((b"review-boundary-v1", b"cache", container,
+                                      boundary, digest, metadata, b""))).hexdigest()
+    row.update(ino=fields[2].decode(), tree=token, eligibility="eligible", reason_code="reviewed")
+
+
+def stat_time(nanoseconds):
+    seconds, fraction = divmod(nanoseconds, 10**9)
+    return (time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(seconds)) + f".{fraction:09d} +0000").encode()
+
+
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+PRIVATE_NAMES = re.compile(
+    rb"(^|[._ -])(credentials?|secrets?|tokens?|passwords?|cookies?|preferences?|config|keyrings?|"
+    rb"local storage|indexeddb|session storage|login data|history|bookmarks|wallet|persistent)([._ -]|$)|"
+    rb"\.(pem|key|p12|kdbx|sqlite|sqlite3)(-(wal|shm))?$", re.I)
+
+
+def directory_record(info):
+    return f"directory:{info.st_dev}:{info.st_ino}:{info.st_uid}".encode()
+
+
+def mount_id(directory):
+    with open(f"/proc/self/fdinfo/{directory}", "rb") as info:
+        return next(line.split()[1] for line in info if line.startswith(b"mnt_id:"))
+
+
+def checked_directory(name, parent, device, mount):
+    directory = os.open(name, DIRECTORY_FLAGS, dir_fd=parent)
+    info = os.fstat(directory)
+    if (info.st_dev == device and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o022 and mount_id(directory) == mount):
+        return directory
+    os.close(directory)
+    raise ValueError("unsafe cache directory")
+
+
+def cache_tree(directory, device, mount, budget, depth=0):
+    """Build a metadata-only snapshot; no links, special files or private data."""
+    if depth > 48:
+        raise ValueError("cache depth limit")
+    before = identity(os.fstat(directory))
+    children = {}
+    size = 0
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            budget[0] -= 1
+            name = os.fsencode(entry.name)
+            info = entry.stat(follow_symlinks=False)
+            if (budget[0] < 0 or info.st_dev != device or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o022 or PRIVATE_NAMES.search(name)):
+                raise ValueError("unsafe cache entry")
+            if stat.S_ISDIR(info.st_mode):
+                child = checked_directory(name, directory, device, mount)
+                try:
+                    nested = cache_tree(child, device, mount, budget, depth + 1)
+                finally:
+                    os.close(child)
+                if nested[0] != identity(info):
+                    raise ValueError("cache directory changed")
+                children[name] = nested
+                size += nested[1]
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                children[name] = (identity(info), info.st_size, None)
+                size += info.st_size
+            else:
+                raise ValueError("unsupported cache entry")
+    if before != identity(os.fstat(directory)) or size >= 10**15:
+        raise ValueError("cache directory changed")
+    return before, size, children
+
+
+def cache_tree_token(path, boundary, tree):
+    digest = hashlib.sha256(b"application-cache-v1\0" + path + b"\0" + boundary + b"\0")
+
+    def add(node):
+        details, _, children = node
+        digest.update(b":".join(str(value).encode() for value in details) + b"\0")
+        if children is not None:
+            for name, entry in sorted(children.items()):
+                digest.update(name + b"\0")
+                add(entry)
+        digest.update(b"\0")
+
+    add(tree)
+    return digest.hexdigest()
+
+
+def cache_file_node(info, device):
+    if (not stat.S_ISREG(info.st_mode) or info.st_dev != device or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022 or info.st_nlink != 1 or info.st_size >= 10**15):
+        raise ValueError("unsafe cache file")
+    return identity(info), info.st_size, None
+
+
+def yay_tracked(directory):
+    base = f"/proc/self/fd/{directory}"
+    index = os.stat(".git/index", dir_fd=directory, follow_symlinks=False)
+    git = os.stat(".git", dir_fd=directory, follow_symlinks=False)
+    if (not stat.S_ISDIR(git.st_mode) or git.st_uid != os.geteuid() or git.st_mode & 0o022
+            or not stat.S_ISREG(index.st_mode) or index.st_uid != os.geteuid() or index.st_mode & 0o022
+            or os.path.lexists(base + "/.git/index.lock") or os.path.lexists(base + "/.git/commondir")):
+        raise ValueError("unsafe Yay checkout")
+    output = bounded_command([*YAY_GIT, "ls-files", "-z", "--cached"], limit=1024 * 1024,
+                             env=YAY_GIT_ENV, cwd=base, descriptors=(directory,))
+    if identity(os.stat(".git/index", dir_fd=directory, follow_symlinks=False)) != identity(index):
+        raise ValueError("Yay index changed")
+    return set(output.split(b"\0"))
+
+
+def clean_app_cache(root, path, device, allowed, boundary, size, ino, token):
+    relative = path.removeprefix(root + b"/")
+    parts = relative.split(b"/")
+    if relative == path or not allowed.fullmatch(relative) or any(p in {b"", b".", b".."} for p in parts):
+        return "skipped unknown_cache 0"
+    changed = "skipped snapshot_changed 0"
+    with open("/proc/self/mountinfo", "rb") as stream:
+        mounts = stream.read()
+    descriptors = []
+    removed = removed_bytes = 0
+    try:
+        directory = os.open(root, DIRECTORY_FLAGS)
+        descriptors.append(directory)
+        mount = mount_id(directory)
+        for name in parts[:-1]:
+            directory = checked_directory(name, directory, device, mount)
+            descriptors.append(directory)
+        parent = directory
+        ancestors = [directory_record(os.fstat(fd)) for fd in reversed(descriptors)]
+        if ancestors != boundary.split(b"\n")[:len(ancestors)]:
+            return changed
+        leaf = parts[-1]
+        observed = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+        file_output = parts[0] == b"yay" or (parts[0] == b"mise" and leaf != b"downloads-cas")
+        if file_output:
+            if parts[0] == b"yay" and leaf in yay_tracked(parent):
+                return changed
+            tree = cache_file_node(observed, device)
+        else:
+            directory = checked_directory(leaf, parent, device, mount)
+            descriptors.append(directory)
+            tree = cache_tree(directory, device, mount, [100000])
+        if (tree[1] != size or tree[0][1] != ino or cache_tree_token(path, boundary, tree) != token):
+            return changed
+        with open("/proc/self/mountinfo", "rb") as stream:
+            if stream.read() != mounts:
+                return changed
+
+        def remove(folder, parent_path, name, node):
+            nonlocal removed, removed_bytes
+            details, size, children = node
+            if os.readlink(f"/proc/self/fd/{folder}".encode()) != parent_path:
+                raise ValueError("cache parent moved")
+            if identity(os.stat(name, dir_fd=folder, follow_symlinks=False)) != details:
+                raise ValueError("cache entry changed")
+            if children is None:
+                os.unlink(name, dir_fd=folder)
+                removed_bytes += size
+            else:
+                child = checked_directory(name, folder, device, mount)
+                try:
+                    if identity(os.fstat(child)) != details:
+                        raise ValueError("cache directory changed")
+                    for leaf, entry in children.items():
+                        remove(child, parent_path + b"/" + name, leaf, entry)
+                    if identity(os.stat(name, dir_fd=folder, follow_symlinks=False))[:2] != details[:2]:
+                        raise ValueError("cache directory replaced")
+                    os.rmdir(name, dir_fd=folder)
+                finally:
+                    os.close(child)
+            removed += 1
+
+        remove(parent, path.rsplit(b"/", 1)[0], parts[-1], tree)
+        return f"removed none {removed_bytes}"
+    except (OSError, ValueError):
+        return f"partial entry_changed_or_removal_failed {removed_bytes}" if removed else changed
+    finally:
+        for fd in reversed(descriptors):
+            os.close(fd)
+
+
+def scan_user_cache(root, boundary, device, refusal, limit, parents, allowed, scope):
+    """Review cache paths and metadata without decoding their contents."""
+    usage = {}
+    for record in sys.stdin.buffer.read(16 * 1024 * 1024 + 1).split(b"\0"):
+        size, sep, path = record.partition(b"\t")
+        if sep and size.isdigit() and len(size) <= 15:
+            usage[path] = int(size)
+    rows = []
+    hidden = total = 0
+
+    def walk(directory, container, records):
+        nonlocal hidden, total
+        tracked = None
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if len(rows) + hidden >= limit:
+                    raise ValueError("cache listing limit")
+                name = os.fsencode(entry.name)
+                path = container + b"/" + name
+                if container == root and ((scope == "user" and name in {b"yay", b"mise"})
+                                          or (scope != "user" and name != scope.encode())):
+                    continue
+                try:
+                    text = path.decode()
+                    details = entry.stat(follow_symlinks=False)
+                except (UnicodeDecodeError, FileNotFoundError):
+                    hidden += 1
+                    continue
+                if len(path) > 1024 or re.search(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]", text):
+                    hidden += 1
+                    continue
+                if details.st_dev != device:
+                    raise ValueError("cache device changed")
+                relative = path[len(root) + 1:]
+                reason = "protected_cache" if relative in {b"omarchy", b"quickshell"} else "unknown_cache"
+                row = {"path": text, "size": usage.get(path), "ino": "0", "tree": "",
+                       "eligibility": "inspect-only", "reason_code": reason,
+                       "cache_type": "", "excluded_size_bytes": None}
+                matches = bool(allowed.fullmatch(relative))
+                is_file = matches and (scope == "yay" or (scope == "mise" and name != b"downloads-cas"))
+                is_group = matches and not is_file
+                if not refusal and is_file:
+                    try:
+                        tree = cache_file_node(details, device)
+                        if scope == "yay":
+                            if tracked is None:
+                                try:
+                                    tracked = yay_tracked(directory)
+                                except (OSError, ValueError):
+                                    tracked = False
+                            if tracked is False or name in tracked:
+                                raise ValueError("Yay output is tracked or cannot be verified")
+                        row.update(size=tree[1], ino=str(details.st_ino),
+                                   tree=cache_tree_token(path, records, tree), eligibility="eligible",
+                                   reason_code="reviewed", cache_type="yayOutput" if scope == "yay" else "miseDownloads")
+                        total += tree[1]
+                    except (OSError, ValueError):
+                        row["reason_code"] = "unsafe_cache_group"
+                elif not refusal and stat.S_ISDIR(details.st_mode) and (is_group or parents.fullmatch(relative)
+                                                                        or relative == b"fontconfig"):
+                    try:
+                        child = checked_directory(name, directory, device, mount)
+                        try:
+                            info = os.fstat(child)
+                            if identity(info) != identity(details):
+                                raise ValueError("cache directory changed")
+                            if relative == b"fontconfig":
+                                scan_fonts(child, path, directory_record(info) + b"\n" + records)
+                                continue
+                            if not is_group:
+                                walk(child, path, directory_record(info) + b"\n" + records)
+                                continue
+                            tree = cache_tree(child, device, mount, [100000])
+                            if tree[1]:
+                                row.update(size=tree[1], ino=str(info.st_ino),
+                                           tree=cache_tree_token(path, records, tree), eligibility="eligible",
+                                           reason_code="reviewed",
+                                           cache_type="miseDownloads" if scope == "mise" else "application")
+                                total += tree[1]
+                        finally:
+                            os.close(child)
+                    except (OSError, ValueError):
+                        row["reason_code"] = "unsafe_cache_group"
+                if stat.S_ISREG(details.st_mode) or stat.S_ISLNK(details.st_mode):
+                    row["size"] = details.st_size
+                rows.append(row)
+
+    def scan_fonts(directory, container, records):
+        nonlocal total
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if len(rows) >= limit:
+                    raise ValueError("cache listing limit")
+                name = os.fsencode(entry.name)
+                if not FONTCONFIG_NAME.fullmatch(name):
+                    continue
+                try:
+                    details = entry.stat(follow_symlinks=False)
+                    if (not stat.S_ISREG(details.st_mode) or details.st_dev != device or details.st_nlink != 1
+                            or not 0 < details.st_size <= MAX_FILE_BYTES or not qualified(
+                                "fontconfig", None, name, directory, identity(details)[:4], lambda _: None)):
+                        continue
+                except OSError:
+                    continue
+                path = container + b"/" + name
+                size = details.st_size
+                fields = (b"regular file", str(device).encode(), str(details.st_ino).encode(),
+                          str(size).encode(), stat_time(details.st_mtime_ns), stat_time(details.st_ctime_ns), b"1", path)
+                row = {"path": path.decode(), "size": size, "cache_type": "fontconfig", "excluded_size_bytes": None}
+                mark_cache_candidate(row, fields, container, records, "fontconfig")
+                rows.append(row)
+                total += size
+
+    directory = os.open(root, DIRECTORY_FLAGS)
+    try:
+        details = os.fstat(directory)
+        if directory_record(details) != boundary.partition(b"\n")[0] or details.st_dev != device:
+            raise ValueError("cache root changed")
+        if details.st_uid != os.geteuid() or details.st_mode & 0o022:
+            refusal = "unsafe_cache_group"
+        mount = mount_id(directory)
+        walk(directory, root, boundary)
+    finally:
+        os.close(directory)
+    print(total, hidden)
+    print(json.dumps(rows, separators=(",", ":"))[1:-1])
+
+
 def main():
     category, container = sys.argv[1], os.fsencode(sys.argv[2])
     if category == "yay-recheck":
         return 0 if yay_recheck(container, sys.argv[3], sys.argv[4], sys.argv[5:]) else 1
-    raw = sys.stdin.buffer.read(MAX_RECORDS_BYTES + 1)
-    if len(raw) > MAX_RECORDS_BYTES or not raw.endswith(b"\0"):
+    if category == "scan-user":
+        boundary, device, refusal, limit, parents, allowed, scope = sys.argv[3:]
+        scan_user_cache(container, os.fsencode(boundary), int(device), refusal, int(limit),
+                        re.compile(os.fsencode(parents)), re.compile(os.fsencode(allowed)), scope)
+        return 0
+    if category == "clean-app":
+        path, device, allowed, boundary, size, ino, token = sys.argv[3:]
+        print(clean_app_cache(container, os.fsencode(path), int(device), re.compile(os.fsencode(allowed)),
+                              os.fsencode(boundary), int(size), int(ino), token))
+        return 0
+    bulk = category == "scan-leaves"
+    limit = 32 * 1024 * 1024 if bulk else MAX_RECORDS_BYTES
+    raw = sys.stdin.buffer.read(limit + 1)
+    if len(raw) > limit or not raw.endswith(b"\0"):
         return 1
     records = raw[:-1].split(b"\0")
     if len(records) % 8 or records[-8] != b"directory" or records[-1] != container:
@@ -538,12 +926,23 @@ def main():
     directory = os.open(container, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         before = os.fstat(directory)
-        if (before.st_uid != os.geteuid() or before.st_mode & 0o022
-                or (before.st_dev, before.st_ino) != (int(records[-7]), int(records[-6]))):
+        if (before.st_dev, before.st_ino) != (int(records[-7]), int(records[-6])):
             return 1
-        approved(category, container, records, directory, sys.argv[3])
+        unsafe = before.st_uid != os.geteuid() or before.st_mode & 0o022
+        if bulk:
+            kind, boundary, device, refusal, count = sys.argv[4:]
+            total, hidden, rows = scan_leaves(container, directory, records, sys.argv[3], kind,
+                                              os.fsencode(boundary), device.encode(),
+                                              "unsafe_cache_group" if unsafe else refusal, int(count))
+        elif unsafe:
+            return 1
+        else:
+            approved(category, container, records, directory, sys.argv[3])
         if identity(os.fstat(directory)) != identity(before):
             return 1
+        if bulk:
+            print(total, hidden)
+            print(json.dumps(rows, separators=(",", ":"))[1:-1])
     finally:
         os.close(directory)
     return 0

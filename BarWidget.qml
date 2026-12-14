@@ -15,6 +15,7 @@ BarWidget {
   readonly property string backendPath: decodeURIComponent(
     Qt.resolvedUrl("scripts/cleaner-backend.sh").toString().replace("file://", ""))
   readonly property int maxReviewedItems: 128
+  readonly property int maxBulkScanItems: 32768
   readonly property int maxCleanupCommandBytes: 65536
   readonly property real maximumScanAge: 5 * 60 * 1000
   readonly property bool developmentPreview: false
@@ -34,6 +35,7 @@ BarWidget {
   property int scanAttempt: 0
   property var pageRequest: null
   property int scanPage: 0
+  property bool scanBulk: false
   // The requested Pacman retention. Three versions is the recommended default.
   property int retentionKeep: 3
   property var bulkSelection: null
@@ -194,7 +196,7 @@ BarWidget {
     if (!popupOpen || scanning || scanProcess.running || cleaning || cleanProcess.running || confirmOpen) return
     if (pageRequest) {
       var request = pageRequest
-      startScan(request.key, request.page)
+      startScan(request.key, request.page, 0, request.bulk)
       pageRequest = null
       return
     }
@@ -204,10 +206,11 @@ BarWidget {
     if (key) startScan(key, 0)
   }
 
-  function startScan(key, page, attempt) {
+  function startScan(key, page, attempt, bulk) {
     if (scanning || scanProcess.running) return
     var category = Dashboard.destination(key).category
     scanPage = page || 0
+    scanBulk = !!bulk || (category === "cache" && scanPage === 0)
     scanAttempt = attempt || 0
     scanCategory = key
     scanRequestId = "scan-" + (++requestSerial)
@@ -215,6 +218,7 @@ BarWidget {
       backendPath, "scan", category, "v1", scanRequestId]
     if (category === "trash" || category === "cache") command.push(String(page || 0))
     if (category === "cache") command.push(key === "cache" ? "user" : key)
+    if (scanBulk) command.push("all")
     if (category === "pacman") command.push(String(retentionKeep))
     scanProcess.command = command
     scanLaunchTimeout.start()
@@ -235,7 +239,7 @@ BarWidget {
   function requestMore() {
     if (!currentScan || !currentScan.hasMore || scanningDestination || listingNotice ||
         cleaning || confirmOpen || cleanupResult) return
-    pageRequest = { key: destinationKey, page: currentScan.page + 1 }
+    pageRequest = { key: destinationKey, page: currentScan.page + 1, bulk: !!bulkSelection }
     maybeScan()
   }
 
@@ -273,10 +277,6 @@ BarWidget {
 
   function finishDiscovery() {
     if (!bulkSelection || bulkSelection.key !== destinationKey || !currentScan) return
-    if (currentScan.hasMore) {
-      requestMore()
-      return
-    }
     var group = bulkSelection.group
     var wanted = currentItems.filter(function(item) {
       return item.eligibility === "eligible" && (!group || item.group === group)
@@ -286,7 +286,8 @@ BarWidget {
       if (!group || !selectedLookup[item.path]) existing.push(item.path)
     })
     selectedPaths = existing
-    bulkSelection = null
+    if (currentScan.hasMore) requestMore()
+    else bulkSelection = null
   }
 
   function deselectAll() {
@@ -336,7 +337,7 @@ BarWidget {
     var parsed = JSON.parse(raw)
     var policy = category === "pacman" || category === "journal"
     if (!parsed || parsed.category !== category || !Array.isArray(parsed.items)
-        || parsed.items.length > maxReviewedItems || parsed.protocol_version !== 1
+        || parsed.items.length > (scanBulk ? maxBulkScanItems : maxReviewedItems) || parsed.protocol_version !== 1
         || parsed.request_id !== scanRequestId || parsed.operation !== "scan" || parsed.completeness !== "complete"
         || (policy && (parsed.mode !== "policy" || typeof parsed.policy_ready !== "boolean"
           || !Number.isSafeInteger(parsed.candidate_count) || parsed.candidate_count < parsed.items.length
@@ -412,7 +413,7 @@ BarWidget {
       try {
         var next = Object.assign({}, scans)
         var result = readScan(category, raw)
-        if (result.page !== scanPage) throw new Error("Mismatched scan batch")
+        if (result.page !== scanPage || (scanBulk && result.hasMore)) throw new Error("Mismatched scan batch")
         if (scanPage > 0) {
           var previous = scans[key]
           if (!previous || previous.page + 1 !== scanPage || !result.inventory ||
@@ -423,6 +424,10 @@ BarWidget {
           result.items = previous.items.concat(result.items)
           result.scannedAt = previous.scannedAt
           result.unlisted += previous.unlisted
+          if (scanBulk) {
+            result.discovered = previous.discovered
+            result.cacheUsage = previous.cacheUsage
+          }
         }
         next[key] = result
         var y = inspection.contentY
@@ -450,7 +455,7 @@ BarWidget {
       var retryable = reason === "root_changed" || reason === "enumeration_failed"
         || reason === "operation_busy" || reason === "scratch_unavailable" || reason === "lock_unavailable"
       if (retryable && scanAttempt < 3 && popupOpen && !cleaning) {
-        scanRetry = { key: key, page: scanPage, attempt: scanAttempt + 1 }
+        scanRetry = { key: key, page: scanPage, attempt: scanAttempt + 1, bulk: scanBulk }
         scanCategory = ""
         retryScanTimer.interval = 250 * (scanAttempt + 1)
         retryScanTimer.restart()
@@ -638,7 +643,7 @@ BarWidget {
     var bytes = Number.isSafeInteger(result.estimated_removed_bytes) && result.estimated_removed_bytes >= 0
       ? result.estimated_removed_bytes : null
     return { status: expected, counts: counts, details: details, removed: removed, estimatedBytes: bytes,
-      message: category === "cache" ? "Result by selected cache file." : "Result by reviewed Trash entry." }
+      message: category === "cache" ? "Result by selected cache entry." : "Result by reviewed Trash entry." }
   }
 
   function handleClean(exitCode, raw) {
@@ -711,7 +716,7 @@ BarWidget {
       if (scanProcess.running) { restart(); return }
       root.scanRetry = null
       if (root.popupOpen && (request.page === 0 || root.destinationKey === request.key))
-        root.startScan(request.key, request.page, request.attempt)
+        root.startScan(request.key, request.page, request.attempt, request.bulk)
       else root.maybeScan()
     }
   }
@@ -1020,9 +1025,9 @@ BarWidget {
           objectName: "inspectionKnowledgePanel"
           width: parent.width
           metadata: root.sharedCacheKnowledge
-          keys: root.destinationKey === "yay" ? ["yayArchives", "yayLogs"]
-            : root.destinationKey === "mise" ? ["mise", "miseTools"]
-            : root.destinationKey === "cache" ? ["cache", "thumbnails", "fontconfig", "mesa", "unknown", "protected"]
+          keys: root.destinationKey === "yay" ? ["yayOutput"]
+            : root.destinationKey === "mise" ? ["miseDownloads", "miseTools"]
+            : root.destinationKey === "cache" ? ["cache", "application", "fontconfig", "unknown", "protected"]
             : [root.categoryKey || "unknown"]
           statusText: root.policyReason ? Knowledge.reason(root.policyReason) : ""
         }
@@ -1159,9 +1164,7 @@ BarWidget {
             if (root.policyReason === "unsupported_configuration") return "Pacman cache layout unsupported"
           }
           if (root.policyTab) return "Review policy"
-          if (root.categoryKey === "trash")
-            return "Review " + root.selectedItems.length + (root.selectedItems.length === 1 ? " selected entry" : " selected entries")
-          return "Review " + root.selectedItems.length + (root.selectedItems.length === 1 ? " selected file" : " selected files")
+          return "Review " + root.selectedItems.length + (root.selectedItems.length === 1 ? " selected entry" : " selected entries")
         }
         bordered: true
         focusable: true

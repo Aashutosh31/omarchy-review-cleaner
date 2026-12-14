@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.2
+
+- Select All gathers the remaining Trash entries in one request. Cache views
+  load eligible entries in bulk so selection does not restart scanning.
+- Review and select whole disposable application cache folders, including
+  browser disk and code caches, thumbnails, and Mesa shaders.
+- Make Mise downloads and generated metadata selectable without a waiting
+  period, and let users choose which untracked Yay packages and build logs to
+  remove without a fixed retention rule.
+- Keep explicit confirmation and recheck selected files and folders before
+  removing them. App profiles, credentials, desktop caches, installed tools,
+  and tracked source remain outside the cleanup scope.
+
 ## 2.0.1
 
 - Show pending scans per category and reuse completed results during navigation.

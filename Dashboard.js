@@ -2,9 +2,9 @@
 
 var destinations = [
   { key: "pacman", category: "pacman", label: "Pacman Cache", subtitle: "Downloaded package archives", icon: "󰏗" },
-  { key: "cache", category: "cache", label: "User Cache", subtitle: "Thumbnails, font indexes and shaders", icon: "󰉋" },
-  { key: "yay", category: "cache", label: "Yay Cache", subtitle: "Package archives and rotated logs", icon: "󰆧" },
-  { key: "mise", category: "cache", label: "Mise Cache", subtitle: "Stale development metadata", icon: "󰅩" },
+  { key: "cache", category: "cache", label: "User Cache", subtitle: "Application caches, thumbnails and shaders", icon: "󰉋" },
+  { key: "yay", category: "cache", label: "Yay Cache", subtitle: "Built packages and build logs", icon: "󰆧" },
+  { key: "mise", category: "cache", label: "Mise Cache", subtitle: "Downloaded archives and tool metadata", icon: "󰅩" },
   { key: "trash", category: "trash", label: "Trash", subtitle: "Previously deleted files", icon: "󰆴" },
   { key: "journal", category: "journal", label: "System Journal", subtitle: "Archived system logs", icon: "󰈙" }
 ]
@@ -64,7 +64,8 @@ function pageStorage(result) {
 }
 
 function cacheGroup(type, container) {
-  return type === "yay" || type === "mise" ? type + ":" + container : type
+  return ["yay", "mise", "application", "yayOutput", "miseDownloads"].indexOf(type) !== -1
+    ? type + ":" + container : type
 }
 
 function cacheGroups(items) {
@@ -75,6 +76,7 @@ function cacheGroups(items) {
     if (!byKey[item.group]) {
       var title = { thumbnails: "Thumbnails", fontconfig: "Fontconfig", mesa: "Mesa shader cache" }[item.group]
         || item.group.split("/").pop()
+      if (item.cacheType === "application") title = item.group.split("/.cache/").pop()
       byKey[item.group] = { key: item.group, title: title, items: [], size: 0 }
       groups.push(byKey[item.group])
     }
@@ -102,6 +104,7 @@ function bytes(value) {
 function itemTitle(item, cache) {
   var name = item.path.split("/").pop()
   if (!cache) return name
+  if (item.cacheType === "application") return "Cache folder: " + name
   if (item.cacheType === "thumbnails") {
     return { normal: "Normal thumbnails", large: "Large thumbnails",
       "x-large": "Extra-large thumbnails", "xx-large": "Largest thumbnails" }[name] || name
