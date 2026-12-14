@@ -30,6 +30,7 @@ MESA_NAME = re.compile(rb"[0-9a-f]{62}")
 PACKAGE_BASE = rb"[a-z0-9@._+-]+"
 PACKAGE_ARCHIVE = re.compile(rb"(" + PACKAGE_BASE + rb")-([A-Za-z0-9._+:]+-[0-9]+(?:\.[0-9]+)?)-"
                              rb"([A-Za-z0-9_]+)\.pkg\.tar\.(?:zst|xz|gz)")
+ROTATED_LOG_SUFFIX = re.compile(rb"\.log\.[1-9][0-9]{0,5}$")
 YAY_GIT = ["/usr/bin/git", "--no-optional-locks", "--literal-pathspecs",
            "-c", "core.fsmonitor=false", "--git-dir=.git", "--work-tree=."]
 YAY_GIT_ENV = {"PATH": "/usr/bin", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
@@ -284,7 +285,13 @@ def yay_ignore_snapshot(directory):
     return [*identity(observed), hashlib.sha256(contents).hexdigest()]
 
 
-def yay_candidates(container, directory, entries, names, evidence):
+def yay_log_pattern(pkgbase):
+    return re.compile(re.escape(pkgbase) + rb"-([A-Za-z0-9._+:]+-[0-9]+(?:\.[0-9]+)?)-"
+                      rb"x86_64-(?:prepare|build|check|package(?:_[A-Za-z0-9@._+-]+)?)"
+                      rb"\.log\.[1-9][0-9]{0,5}")
+
+
+def yay_candidates(container, directory, entries, names, evidence, *, logs_only=False):
     home = Path(os.fsdecode(container)).parents[2]
     if not yay_default_builddir(home):
         raise ValueError("unsupported Yay build directory")
@@ -324,7 +331,7 @@ def yay_candidates(container, directory, entries, names, evidence):
 
     retention = {}
     retained = {}
-    for group in packages.values():
+    for group in (() if logs_only else packages.values()):
         newer = []
         removals = set()
         for version, name in sorted(group, key=functools.cmp_to_key(
@@ -340,9 +347,7 @@ def yay_candidates(container, directory, entries, names, evidence):
 
     # Rotated logs no longer receive makepkg output. Require the generated
     # filename for a verified build and an explicit repository ignore rule.
-    log_pattern = re.compile(re.escape(pkgbase) + rb"-([A-Za-z0-9._+:]+-[0-9]+(?:\.[0-9]+)?)-"
-                             rb"x86_64-(?:prepare|build|check|package(?:_[A-Za-z0-9@._+-]+)?)"
-                             rb"\.log\.[1-9][0-9]{0,5}")
+    log_pattern = yay_log_pattern(pkgbase)
     log_builds = {}
     for name in entries.keys() - tracked:
         match = log_pattern.fullmatch(name)
@@ -664,7 +669,7 @@ def cache_tree(directory, device, mount, budget, depth=0):
     return before, size, children
 
 
-def cache_tree_token(path, boundary, tree):
+def cache_tree_token(path, boundary, tree, evidence=b""):
     digest = hashlib.sha256(b"application-cache-v1\0" + path + b"\0" + boundary + b"\0")
 
     def add(node):
@@ -677,6 +682,7 @@ def cache_tree_token(path, boundary, tree):
         digest.update(b"\0")
 
     add(tree)
+    digest.update(evidence)
     return digest.hexdigest()
 
 
@@ -702,6 +708,39 @@ def yay_tracked(directory):
     return set(output.split(b"\0"))
 
 
+def yay_log_evidence(container, directory, device):
+    """Bind reviewed logs to existing makepkg archives and checkout ignore rules."""
+    pattern = yay_log_pattern(container.rsplit(b"/", 1)[-1])
+    entries = {}
+    # A separate open preserves the position of the caller's directory iterator.
+    scan_fd = os.open(b".", DIRECTORY_FLAGS, dir_fd=directory)
+    try:
+        with os.scandir(scan_fd) as listing:
+            for entry in listing:
+                name = os.fsencode(entry.name)
+                if not (pattern.fullmatch(name) or PACKAGE_ARCHIVE.fullmatch(name)):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    node = cache_file_node(info, device)
+                except (OSError, ValueError):
+                    continue
+                entries[name] = node[0][:4]
+                if len(entries) > 2048:
+                    raise ValueError("Yay output limit")
+    finally:
+        os.close(scan_fd)
+    if not any(pattern.fullmatch(name) for name in entries):
+        return {}
+    config = os.stat(".git/config", dir_fd=directory, follow_symlinks=False)
+    cache_file_node(config, device)
+    evidence = {}
+    selected = yay_candidates(container, directory, entries, entries.keys(), evidence, logs_only=True)
+    return {name: json.dumps([evidence["ignore"], evidence["logs"][os.fsdecode(name)],
+                              evidence["archives"][evidence["logs"][os.fsdecode(name)]]]).encode()
+            for name in selected}
+
+
 def clean_app_cache(root, path, device, allowed, boundary, size, ino, token):
     relative = path.removeprefix(root + b"/")
     parts = relative.split(b"/")
@@ -712,6 +751,7 @@ def clean_app_cache(root, path, device, allowed, boundary, size, ino, token):
         mounts = stream.read()
     descriptors = []
     removed = removed_bytes = 0
+    evidence = b""
     try:
         directory = os.open(root, DIRECTORY_FLAGS)
         descriptors.append(directory)
@@ -727,14 +767,19 @@ def clean_app_cache(root, path, device, allowed, boundary, size, ino, token):
         observed = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
         file_output = parts[0] == b"yay" or (parts[0] == b"mise" and leaf != b"downloads-cas")
         if file_output:
-            if parts[0] == b"yay" and leaf in yay_tracked(parent):
-                return changed
+            if parts[0] == b"yay":
+                if leaf in yay_tracked(parent):
+                    return changed
+                if ROTATED_LOG_SUFFIX.search(leaf):
+                    evidence = yay_log_evidence(path.rsplit(b"/", 1)[0], parent, device).get(leaf)
+                    if evidence is None:
+                        return "skipped yay_log_eligibility_changed 0"
             tree = cache_file_node(observed, device)
         else:
             directory = checked_directory(leaf, parent, device, mount)
             descriptors.append(directory)
             tree = cache_tree(directory, device, mount, [100000])
-        if (tree[1] != size or tree[0][1] != ino or cache_tree_token(path, boundary, tree) != token):
+        if (tree[1] != size or tree[0][1] != ino or cache_tree_token(path, boundary, tree, evidence) != token):
             return changed
         with open("/proc/self/mountinfo", "rb") as stream:
             if stream.read() != mounts:
@@ -786,6 +831,7 @@ def scan_user_cache(root, boundary, device, refusal, limit, parents, allowed, sc
     def walk(directory, container, records):
         nonlocal hidden, total
         tracked = None
+        reviewed_logs = None
         with os.scandir(directory) as entries:
             for entry in entries:
                 if len(rows) + hidden >= limit:
@@ -817,6 +863,7 @@ def scan_user_cache(root, boundary, device, refusal, limit, parents, allowed, sc
                 if not refusal and is_file:
                     try:
                         tree = cache_file_node(details, device)
+                        evidence = b""
                         if scope == "yay":
                             if tracked is None:
                                 try:
@@ -825,8 +872,17 @@ def scan_user_cache(root, boundary, device, refusal, limit, parents, allowed, sc
                                     tracked = False
                             if tracked is False or name in tracked:
                                 raise ValueError("Yay output is tracked or cannot be verified")
+                            if ROTATED_LOG_SUFFIX.search(name):
+                                if reviewed_logs is None:
+                                    try:
+                                        reviewed_logs = yay_log_evidence(container, directory, device)
+                                    except (OSError, ValueError):
+                                        reviewed_logs = {}
+                                evidence = reviewed_logs.get(name)
+                                if evidence is None:
+                                    raise ValueError("Yay log could not be tied to a build")
                         row.update(size=tree[1], ino=str(details.st_ino),
-                                   tree=cache_tree_token(path, records, tree), eligibility="eligible",
+                                   tree=cache_tree_token(path, records, tree, evidence), eligibility="eligible",
                                    reason_code="reviewed", cache_type="yayOutput" if scope == "yay" else "miseDownloads")
                         total += tree[1]
                     except (OSError, ValueError):

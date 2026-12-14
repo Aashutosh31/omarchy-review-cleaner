@@ -7,8 +7,8 @@
 - Review and select whole disposable application cache folders, including
   browser disk and code caches, thumbnails, and Mesa shaders.
 - Make Mise downloads and generated metadata selectable without a waiting
-  period, and let users choose which untracked Yay packages and build logs to
-  remove without a fixed retention rule.
+  period, and let users choose which untracked Yay packages and verified
+  rotated build logs to remove without a fixed retention rule.
 - Keep explicit confirmation and recheck selected files and folders before
   removing them. App profiles, credentials, desktop caches, installed tools,
   and tracked source remain outside the cleanup scope.

@@ -74,15 +74,15 @@ var topics = {
   },
   yayOutput: {
     label: "Yay Build Output", mode: "snapshot",
-    contents: "Untracked package archives, signatures and build logs in Yay checkouts.",
+    contents: "Untracked package archives and signatures, plus verified rotated build logs in Yay checkouts.",
     purpose: "Keeping archives makes reinstalling or rolling back faster. Logs help diagnose build failures.",
-    eligibility: "Choose which generated packages and logs to remove, including recent ones.",
+    eligibility: "Choose which packages to remove, including recent ones. A rotated log qualifies only when the checkout ignores it and a matching build archive verifies its build.",
     consequence: "Reinstalling or rolling back may need another build. Deleted logs cannot be recreated exactly.",
-    protected: "Installed packages, tracked files, source trees and local changes to source files.",
+    protected: "Installed packages, tracked files, source trees, active logs and unverified diagnostics.",
     recovery: "Yay can rebuild packages when their sources are still available.",
     approach: "Finish any active build first and keep copies you need offline.",
     paths: "Generated output directly under ~/.cache/yay/<package>.",
-    execution: "Rechecks the file's identity and whether it is tracked before unlinking."
+    execution: "Rechecks file identity, Git tracking and, for rotated logs, the matching archive and ignore rules before unlinking."
   },
   miseDownloads: {
     label: "Mise Downloads and Metadata", mode: "snapshot",

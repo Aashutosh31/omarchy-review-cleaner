@@ -548,8 +548,8 @@ BarWidget {
     if (review.category === "cache") {
       // Process eligible build logs before their matching package archives.
       var order = review.items.slice().sort(function(left, right) {
-        return Number(left.cacheType === "yay" && /\.pkg\.tar\./.test(left.path.split("/").pop()))
-          - Number(right.cacheType === "yay" && /\.pkg\.tar\./.test(right.path.split("/").pop()))
+        return Number((left.cacheType === "yay" || left.cacheType === "yayOutput") && /\.pkg\.tar\./.test(left.path.split("/").pop()))
+          - Number((right.cacheType === "yay" || right.cacheType === "yayOutput") && /\.pkg\.tar\./.test(right.path.split("/").pop()))
       })
       review = Object.freeze(Object.assign({}, review, {items: Object.freeze(order)}))
     }
