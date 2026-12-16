@@ -1,4 +1,4 @@
-# Review Cleaner 2.0.1
+# Review Cleaner
 
 A small broom in the Omarchy bar that opens a review-first disk cleanup card.
 Trash offers a reviewed snapshot. Pacman and Journal use separate policy
