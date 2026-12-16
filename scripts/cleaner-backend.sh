@@ -169,6 +169,9 @@ displayable_path() {
      ! "$1" =~ $'\xe2\x80'[$'\x8e'$'\x8f'$'\xaa'-$'\xae'] &&
      ! "$1" =~ $'\xe2\x81'[$'\xa6'-$'\xa9'] &&
      "$1" != *$'\xd8\x9c'* ]] || return 1
+  # Printable ASCII is already valid UTF-8. Only other names need iconv.
+  local printable_ascii='^[ -~]*$'
+  [[ "$1" =~ $printable_ascii ]] && return 0
   printf '%s' "$1" | utf8 >/dev/null 2>&1
 }
 

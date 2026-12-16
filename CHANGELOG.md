@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.3
+
+- Hide the popup during cleanup and reopen it to see progress or results.
+  The bar icon shows when cleanup is running.
+- Reduce cleanup overhead by processing more entries per bounded batch and
+  skipping UTF-8 conversion for printable ASCII paths. Deletion checks remain
+  in place.
+
 ## 2.0.2
 
 - Select All gathers the remaining Trash entries in one request. Cache views

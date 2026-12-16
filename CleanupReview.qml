@@ -137,10 +137,9 @@ Item {
     spacing: Style.space(8)
     Button {
       width: (parent.width - parent.spacing) / 2
-      text: "Go back"
+      text: review.busy ? "Hide popup" : "Go back"
       bordered: true
       focusable: true
-      enabled: !review.busy
       onClicked: review.cancelled()
     }
     Button {

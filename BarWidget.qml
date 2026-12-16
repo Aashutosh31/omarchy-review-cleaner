@@ -128,10 +128,11 @@ BarWidget {
 
   function open() { popupOpen = true }
   function close() {
-    if (cleaning) return
-    review = null
-    bulkSelection = null
-    pageRequest = null
+    if (!cleaning) {
+      review = null
+      bulkSelection = null
+      pageRequest = null
+    }
     popupOpen = false
   }
   function toggle() { if (popupOpen) close(); else open() }
@@ -169,8 +170,8 @@ BarWidget {
   }
 
   function goBack() {
-    if (cleaning) return
-    if (confirmOpen) cancelConfirmation()
+    if (cleaning) close()
+    else if (confirmOpen) cancelConfirmation()
     else if (cleanupResult) {
       cleanupResult = null
       Qt.callLater(navBack.forceActiveFocus)
@@ -566,7 +567,7 @@ BarWidget {
     if (review.category === "pacman") args.push(String(review.retention))
     var commandBytes = args.join("").length + args.length
     var batch = []
-    while (cleanOffset + batch.length < review.items.length && batch.length < 32) {
+    while (cleanOffset + batch.length < review.items.length && batch.length < maxReviewedItems) {
       var item = review.items[cleanOffset + batch.length]
       var record = [item.path, String(item.size), item.ino, item.tree]
       var bytes = record.reduce(function(total, arg) {
@@ -698,13 +699,17 @@ BarWidget {
     // The User Cache result carries the discovered size of all cache folders.
     if (category === "cache" && key !== "cache") invalidate("cache")
     maybeScan()
-    Qt.callLater(resultBack.forceActiveFocus)
+    if (popupOpen) Qt.callLater(resultBack.forceActiveFocus)
   }
 
   onPopupOpenChanged: {
     if (!popupOpen) return
     now = Date.now()
-    showOverview()
+    if (cleaning) Qt.callLater(navBack.forceActiveFocus)
+    else if (cleanupResult) {
+      maybeScan()
+      Qt.callLater(resultBack.forceActiveFocus)
+    } else showOverview()
   }
 
   Timer {
@@ -748,9 +753,22 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: "󰃢"
-    tooltipText: root.developmentPreview ? "Review Cleaner · Development preview" : "Review Cleaner"
+    tooltipText: root.developmentPreview ? "Review Cleaner · Development preview"
+      : root.cleaning ? "Review Cleaner · Cleanup running" : "Review Cleaner"
     active: root.popupOpen
     onPressed: root.toggle()
+  }
+
+  Rectangle {
+    objectName: "cleanupActivity"
+    width: Style.space(6)
+    height: width
+    radius: width / 2
+    anchors.right: button.right
+    anchors.top: button.top
+    anchors.margins: Style.space(3)
+    color: Commons.Color.accent
+    visible: root.cleaning
   }
 
   Process {
@@ -818,9 +836,8 @@ BarWidget {
           id: navBack
           objectName: "dashboardBack"
           visible: !!root.destination
-          enabled: !root.cleaning
-          text: Commons.I18n.rightToLeft ? "→" : "←"
-          Accessible.name: "Go back"
+          text: root.cleaning ? "Hide" : Commons.I18n.rightToLeft ? "→" : "←"
+          Accessible.name: root.cleaning ? "Hide cleanup popup" : "Go back"
           focusable: true
           bordered: true
           anchors.verticalCenter: parent.verticalCenter
@@ -847,10 +864,11 @@ BarWidget {
           }
           DashboardText {
             width: parent.width
-            text: root.cleaning ? (root.policyTab ? "Running policy · authorization may be required" : "Cleanup is running…")
-              : root.scanningDestination ? (root.scanCategory === root.destinationKey ? "Scanning…" : "Waiting to scan…")
+            text: root.cleaning ? (root.policyTab ? "Running policy · authorization may be required"
+                : root.cleanOffset + " of " + root.reviewItems.length + " entries processed")
               : root.confirmOpen ? (root.destination ? root.destination.label : "Cleanup review")
               : root.cleanupResult ? (root.destination ? root.destination.label : "Cleanup result")
+              : root.scanningDestination ? (root.scanCategory === root.destinationKey ? "Scanning…" : "Waiting to scan…")
               : root.destination ? root.destination.subtitle : "Understand. Review. Clean."
             subdued: true
           }
@@ -1194,7 +1212,7 @@ BarWidget {
           waiting: root.scanning || scanProcess.running
           expired: root.reviewExpired
           error: root.reviewExpired && !root.cleaning ? "This scan is older than five minutes. Go back and refresh." : root.confirmError
-          onCancelled: root.cancelConfirmation()
+          onCancelled: root.goBack()
           onConfirmed: root.confirmCleanup()
         }
       }
